@@ -175,10 +175,14 @@ internal sealed class AppHostLauncher(
         AppHostProjectSearchResult searchResult;
         try
         {
-            searchResult = await projectLocator.UseOrFindAppHostProjectFileAsync(
+            // Defer MSBuild evaluation until the detached child's build when --no-build is not requested,
+            // avoiding a cold `dotnet msbuild` round-trip in the parent launcher process.
+            var deferMsBuildEvaluationUntilBuild = !additionalArgs.Contains("--no-build", StringComparer.Ordinal);
+            searchResult = await projectLocator.UseOrFindAppHostProjectFileForLaunchAsync(
                 passedAppHostProjectFile,
                 multipleAppHostBehavior,
                 createSettingsFile: false,
+                deferMsBuildEvaluationUntilBuild,
                 cancellationToken);
         }
         catch (ProjectLocatorException ex)
@@ -633,7 +637,12 @@ internal sealed class AppHostLauncher(
                     }
                 }
 
-                var waitTask = Task.Delay(TimeSpan.FromMilliseconds(500), timeProvider, cancellationToken);
+                // Poll frequently during initial startup so the parent launcher detects the backchannel socket
+                // within ~50ms of the AppHost opening it rather than adding up to 500ms of tail latency.
+                var pollDelay = scanCount <= 200
+                    ? TimeSpan.FromMilliseconds(50)
+                    : TimeSpan.FromMilliseconds(250);
+                var waitTask = Task.Delay(pollDelay, timeProvider, cancellationToken);
                 var completedWaitTask = await Task.WhenAny(childExitTask, waitTask).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 if (completedWaitTask == childExitTask)

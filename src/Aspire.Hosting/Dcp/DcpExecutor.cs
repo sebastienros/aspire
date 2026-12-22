@@ -126,6 +126,13 @@ internal sealed class DcpExecutor : IDcpExecutor, IDcpObjectFactory, IAsyncDispo
     {
         using var activity = ProfilingTelemetry.StartDcpRunApplication(_configuration, _model.Resources.Count);
 
+        // DCP has already been launched by DcpHost.StartAsync and is writing its kubeconfig in parallel.
+        // Begin reading the kubeconfig immediately so the client is ready by the time resources are prepared.
+        if (_kubernetesService is KubernetesService kubernetesService)
+        {
+            _ = kubernetesService.PrewarmClientAsync(ct);
+        }
+
         // Container runtime details are only needed when the model has containers.
         _dcpInfo = _model.Resources.Any(r => r.IsContainer())
             ? await _dcpDependencyCheckService.GetDcpInfoAsync(cancellationToken: ct).ConfigureAwait(false)

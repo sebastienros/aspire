@@ -185,7 +185,7 @@ internal static partial class DotnetProjectBuildCoordinator
         BeforeResourceStartedEvent started,
         CancellationToken cancellationToken)
     {
-        if (started.Resource is not DotnetProjectBuildResource { BuildLogPath: { } buildLogPath } buildResource)
+        if (started.Resource is not DotnetProjectBuildResource buildResource)
         {
             return;
         }
@@ -201,6 +201,13 @@ internal static partial class DotnetProjectBuildCoordinator
         }
 
         var logger = started.Services.GetRequiredService<ResourceLoggerService>().GetLogger(buildResource);
+        buildResource.BeginRunPropertiesCaptureAttempt(logger);
+
+        if (buildResource.BuildLogPath is not { } buildLogPath)
+        {
+            return;
+        }
+
         var applicationStopped = started.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopped;
         var launchLock = await buildResource.AcquireBuildLaunchLockAsync(logger, cancellationToken).ConfigureAwait(false);
         var buildLog = new FileInfo(buildLogPath);
@@ -627,7 +634,37 @@ internal static partial class DotnetProjectBuildCoordinator
             _registrations.Add(new ResourceRegistration(resource, externalBuildCapability, buildOnly));
         }
 
-        public async Task WaitForBuildCompletionAsync(
+        public Task WaitForBuildCompletionAsync(
+            DotnetProjectResource resource,
+            IServiceProvider services,
+            CancellationToken cancellationToken) =>
+            WaitForBuildCompletionCoreAsync(resource, services, cancellationToken);
+
+        internal async Task<DotnetProjectRunProperties?> WaitForBuildAndTryGetCapturedRunPropertiesAsync(
+            DotnetProjectResource resource,
+            string projectPath,
+            bool allowCapturedProperties,
+            IServiceProvider services,
+            CancellationToken cancellationToken)
+        {
+            var rebuilderUsed = await WaitForBuildCompletionCoreAsync(resource, services, cancellationToken).ConfigureAwait(false);
+            if (!allowCapturedProperties || rebuilderUsed)
+            {
+                return null;
+            }
+
+            foreach (var buildResource in _ownedBuildResources)
+            {
+                if (buildResource.TryGetCapturedRunProperties(projectPath, out var captured))
+                {
+                    return captured;
+                }
+            }
+
+            return null;
+        }
+
+        private async Task<bool> WaitForBuildCompletionCoreAsync(
             DotnetProjectResource resource,
             IServiceProvider services,
             CancellationToken cancellationToken)
@@ -643,6 +680,7 @@ internal static partial class DotnetProjectBuildCoordinator
             // action creates the plan. Waiting here must not block that event or depend on application readiness.
             await materializationTask.WaitAsync(cancellationToken).ConfigureAwait(false);
 
+            var rebuilderUsed = false;
             var registration = _registrations.Single(
                 registration => ReferenceEquals(registration.Resource, resource));
             if (registration.FinalBuildResource is { } finalBuildResource)
@@ -665,9 +703,12 @@ internal static partial class DotnetProjectBuildCoordinator
                      state == KnownResourceStates.Stopping ||
                      KnownResourceStates.TerminalStates.Contains(state)))
                 {
+                    rebuilderUsed = true;
                     await WaitForSuccessfulBuildAsync(services, rebuilder, cancellationToken).ConfigureAwait(false);
                 }
             }
+
+            return rebuilderUsed;
         }
 
         public void AddEagerBuildDependencies()
@@ -1105,8 +1146,14 @@ internal static partial class DotnetProjectBuildCoordinator
                 }
 
                 // Later groups must finish waiting for their predecessor before taking the same directory lock.
+                // Register the run-properties capture callback after user build-environment callbacks so user-defined
+                // CustomAfterMicrosoftCommonTargets values are already visible and respected.
                 foreach (var buildResource in buildResources)
                 {
+                    var captureEnvironmentAnnotation = new EnvironmentCallbackAnnotation(buildResource.ApplyRunPropertiesCaptureEnvironment);
+                    buildResource.Annotations.Add(captureEnvironmentAnnotation);
+                    rollbackActions.Push(() => buildResource.Annotations.Remove(captureEnvironmentAnnotation));
+
                     var subscription = _builder.Eventing.Subscribe<BeforeResourceStartedEvent>(buildResource, ReserveBuildLaunchAsync);
                     rollbackActions.Push(() => _builder.Eventing.Unsubscribe(subscription));
                 }

@@ -124,6 +124,65 @@ public class DotnetProjectRunPropertiesResolverTests(ITestOutputHelper outputHel
     }
 
     [Fact]
+    public void TryParseCapturedPropertiesFileUnescapesPercentAndNewlines()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        var projectPath = Path.Combine(workspace.Path, "WebApp.csproj");
+        var capturedFilePath = Path.Combine(workspace.Path, "run-properties.txt");
+        var targetDllPath = Path.Combine(workspace.Path, "bin", "Debug", "net10.0", "WebApp.dll");
+
+        File.WriteAllText(
+            capturedFilePath,
+            $"""
+            Project={projectPath}
+            RunCommand="dotnet"
+            RunArguments=exec "{targetDllPath}" --pct "100%25" --list "a;b" --nl "line1%0D%0Aline2"
+            RunWorkingDirectory=
+            TargetPath={targetDllPath}
+            UseAppHost=false
+            """,
+            new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+        var parsed = DotnetProjectRunPropertiesResolver.TryParseCapturedPropertiesFile(
+            capturedFilePath,
+            out var parsedProjectPath,
+            out var runProperties);
+
+        Assert.True(parsed);
+        Assert.Equal(projectPath, parsedProjectPath);
+        Assert.Equal(
+            new(
+                "dotnet",
+                $"exec \"{targetDllPath}\" --pct \"100%\" --list \"a;b\" --nl \"line1\r\nline2\"",
+                WorkingDirectory: null,
+                targetDllPath,
+                UseAppHost: false),
+            runProperties);
+    }
+
+    [Fact]
+    public void TryParseCapturedPropertiesFileReturnsFalseForIncompletePayload()
+    {
+        using var workspace = TemporaryWorkspace.Create(outputHelper);
+        var capturedFilePath = Path.Combine(workspace.Path, "incomplete.txt");
+        File.WriteAllText(
+            capturedFilePath,
+            """
+            Project=/tmp/WebApp.csproj
+            RunCommand=dotnet
+            """);
+
+        var parsed = DotnetProjectRunPropertiesResolver.TryParseCapturedPropertiesFile(
+            capturedFilePath,
+            out var parsedProjectPath,
+            out var runProperties);
+
+        Assert.False(parsed);
+        Assert.Null(parsedProjectPath);
+        Assert.Null(runProperties);
+    }
+
+    [Fact]
     [RequiresTools(["dotnet"])]
     public void ResolutionRemovingInheritedMsBuildPathsMatchesEvaluationWithoutThem()
     {

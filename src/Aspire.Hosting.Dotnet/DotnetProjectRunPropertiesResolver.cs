@@ -3,6 +3,8 @@
 
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
+using System.Text;
 using System.Text.Json;
 using Aspire.Shared;
 using Microsoft.Extensions.Logging;
@@ -169,31 +171,14 @@ internal static class DotnetProjectRunPropertiesResolver
             var runWorkingDirectory = properties.GetProperty("RunWorkingDirectory").GetString();
             var targetPath = properties.GetProperty("TargetPath").GetString();
             var useAppHost = properties.GetProperty("UseAppHost").GetString();
-            var normalizedCommand = command?.Trim().Trim('"');
-            var normalizedWorkingDirectory = string.IsNullOrEmpty(runWorkingDirectory)
-                ? null
-                : Path.GetFullPath(runWorkingDirectory, Path.GetDirectoryName(Path.GetFullPath(projectPath))!);
-            if (string.IsNullOrWhiteSpace(normalizedCommand))
-            {
-                throw new DistributedApplicationException(
-                    $"dotnet msbuild returned an empty run command for project '{projectPath}'.");
-            }
 
-            if (string.IsNullOrWhiteSpace(targetPath))
-            {
-                throw new DistributedApplicationException(
-                    $"dotnet msbuild returned an empty target path for project '{projectPath}'.");
-            }
-
-            var normalizedTargetPath = Path.GetFullPath(
-                targetPath.Trim(),
-                Path.GetDirectoryName(Path.GetFullPath(projectPath))!);
-            return new(
-                normalizedCommand,
+            return CreateNormalizedRunProperties(
+                projectPath,
+                command,
                 arguments,
-                normalizedWorkingDirectory,
-                normalizedTargetPath,
-                string.Equals(useAppHost, bool.TrueString, StringComparison.OrdinalIgnoreCase));
+                runWorkingDirectory,
+                targetPath,
+                useAppHost);
         }
         catch (Exception ex) when (ex is ArgumentException or JsonException or InvalidOperationException or KeyNotFoundException or IOException or UnauthorizedAccessException)
         {
@@ -201,6 +186,190 @@ internal static class DotnetProjectRunPropertiesResolver
                 $"dotnet msbuild returned an invalid run-command response for project '{projectPath}'.",
                 ex);
         }
+    }
+
+    internal static DotnetProjectRunProperties CreateNormalizedRunProperties(
+        string projectPath,
+        string? command,
+        string? arguments,
+        string? runWorkingDirectory,
+        string? targetPath,
+        string? useAppHost)
+    {
+        var projectDirectory = Path.GetDirectoryName(Path.GetFullPath(projectPath))!;
+        var normalizedCommand = command?.Trim().Trim('"');
+        var normalizedWorkingDirectory = string.IsNullOrEmpty(runWorkingDirectory)
+            ? null
+            : Path.GetFullPath(runWorkingDirectory, projectDirectory);
+        if (string.IsNullOrWhiteSpace(normalizedCommand))
+        {
+            throw new DistributedApplicationException(
+                $"dotnet msbuild returned an empty run command for project '{projectPath}'.");
+        }
+
+        if (string.IsNullOrWhiteSpace(targetPath))
+        {
+            throw new DistributedApplicationException(
+                $"dotnet msbuild returned an empty target path for project '{projectPath}'.");
+        }
+
+        var normalizedTargetPath = Path.GetFullPath(targetPath.Trim(), projectDirectory);
+
+        return new(
+            normalizedCommand,
+            arguments ?? string.Empty,
+            normalizedWorkingDirectory,
+            normalizedTargetPath,
+            string.Equals(useAppHost, bool.TrueString, StringComparison.OrdinalIgnoreCase));
+    }
+
+    // Parses a sidecar file emitted by `_AspireCaptureRunProperties` during the coordinated build.
+    // Raw format (UTF-8, optionally prefixed by BOM from WriteLinesToFile):
+    //   Project=/path/to/WebApp.csproj
+    //   RunCommand="dotnet"
+    //   RunArguments=exec "/path/to/bin/Debug/net10.0/WebApp.dll" --pct "100%25" --nl "line1%0Aline2"
+    //   RunWorkingDirectory=
+    //   TargetPath=/path/to/bin/Debug/net10.0/WebApp.dll
+    //   UseAppHost=false
+    // `%`, CR, and LF inside values are percent-encoded as `%25`, `%0D`, and `%0A` so each property
+    // occupies exactly one line even when RunArguments contains newlines or literal `%` sequences.
+    internal static bool TryParseCapturedPropertiesFile(
+        string filePath,
+        [NotNullWhen(true)] out string? projectPath,
+        [NotNullWhen(true)] out DotnetProjectRunProperties? runProperties)
+    {
+        projectPath = null;
+        runProperties = null;
+
+        string content;
+        try
+        {
+            content = File.ReadAllText(filePath, Encoding.UTF8);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+
+        if (content.Length > 0 && content[0] == '\uFEFF')
+        {
+            content = content[1..];
+        }
+
+        string? rawProject = null;
+        string? rawCommand = null;
+        string? rawArguments = null;
+        string? rawWorkingDirectory = null;
+        string? rawTargetPath = null;
+        string? rawUseAppHost = null;
+
+        foreach (var line in content.AsSpan().EnumerateLines())
+        {
+            if (line.IsEmpty)
+            {
+                continue;
+            }
+
+            var equalsIndex = line.IndexOf('=');
+            if (equalsIndex <= 0)
+            {
+                return false;
+            }
+
+            var key = line[..equalsIndex];
+            var value = UnescapeCapturedLineValue(line[(equalsIndex + 1)..]);
+
+            switch (key)
+            {
+                case "Project":
+                    rawProject = value;
+                    break;
+                case "RunCommand":
+                    rawCommand = value;
+                    break;
+                case "RunArguments":
+                    rawArguments = value;
+                    break;
+                case "RunWorkingDirectory":
+                    rawWorkingDirectory = value;
+                    break;
+                case "TargetPath":
+                    rawTargetPath = value;
+                    break;
+                case "UseAppHost":
+                    rawUseAppHost = value;
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(rawProject) ||
+            string.IsNullOrWhiteSpace(rawCommand) ||
+            string.IsNullOrWhiteSpace(rawTargetPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            var fullProjectPath = Path.GetFullPath(rawProject);
+            runProperties = CreateNormalizedRunProperties(
+                fullProjectPath,
+                rawCommand,
+                rawArguments,
+                rawWorkingDirectory,
+                rawTargetPath,
+                rawUseAppHost);
+            projectPath = fullProjectPath;
+
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or DistributedApplicationException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    internal static string UnescapeCapturedLineValue(ReadOnlySpan<char> value)
+    {
+        if (value.IndexOf('%') < 0)
+        {
+            return value.ToString();
+        }
+
+        var builder = new StringBuilder(value.Length);
+        for (var i = 0; i < value.Length; i++)
+        {
+            if (value[i] == '%' && i + 2 < value.Length)
+            {
+                var pair = value.Slice(i + 1, 2);
+                if (pair.Equals("25", StringComparison.OrdinalIgnoreCase))
+                {
+                    builder.Append('%');
+                    i += 2;
+                    continue;
+                }
+
+                if (pair.Equals("0D", StringComparison.OrdinalIgnoreCase))
+                {
+                    builder.Append('\r');
+                    i += 2;
+                    continue;
+                }
+
+                if (pair.Equals("0A", StringComparison.OrdinalIgnoreCase))
+                {
+                    builder.Append('\n');
+                    i += 2;
+                    continue;
+                }
+            }
+
+            builder.Append(value[i]);
+        }
+
+        return builder.ToString();
     }
 
     private static List<string> GetMsBuildErrorLines(string standardOutput, string standardError)

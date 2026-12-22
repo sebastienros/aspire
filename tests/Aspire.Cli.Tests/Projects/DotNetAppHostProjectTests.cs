@@ -5097,6 +5097,119 @@ public class DotNetAppHostProjectTests(ITestOutputHelper outputHelper) : IDispos
         return bundleRoot;
     }
 
+    [Fact]
+    public void HasUnambiguousStaticAppHostDeclaration_AcceptsExplicitMarkersAndRejectsOverridesOrHeuristics()
+    {
+        var packageAppHostDir = _workspace.WorkspaceRoot.CreateSubdirectory("PackageAppHost");
+        var packageAppHost = new FileInfo(Path.Combine(packageAppHostDir.FullName, "MyHost.csproj"));
+        File.WriteAllText(packageAppHost.FullName, """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <OutputType>Exe</OutputType>
+                <TargetFramework>net10.0</TargetFramework>
+              </PropertyGroup>
+              <ItemGroup>
+                <PackageReference Include="Aspire.Hosting.AppHost" Version="17.1.0" />
+              </ItemGroup>
+            </Project>
+            """);
+
+        var overriddenDir = _workspace.WorkspaceRoot.CreateSubdirectory("OverriddenAppHost");
+        var overriddenAppHost = new FileInfo(Path.Combine(overriddenDir.FullName, "Overridden.AppHost.csproj"));
+        File.WriteAllText(overriddenAppHost.FullName, """
+            <Project Sdk="Aspire.AppHost.Sdk/13.2.0">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+                <IsAspireHost>false</IsAspireHost>
+              </PropertyGroup>
+            </Project>
+            """);
+
+        var heuristicOnlyDir = _workspace.WorkspaceRoot.CreateSubdirectory("HeuristicOnly");
+        var heuristicOnlyProject = new FileInfo(Path.Combine(heuristicOnlyDir.FullName, "Sample.AppHost.csproj"));
+        File.WriteAllText(heuristicOnlyProject.FullName, """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+
+        Assert.True(DotNetAppHostProject.HasUnambiguousStaticAppHostDeclaration(packageAppHost));
+        Assert.False(DotNetAppHostProject.HasUnambiguousStaticAppHostDeclaration(overriddenAppHost));
+        Assert.False(DotNetAppHostProject.HasUnambiguousStaticAppHostDeclaration(heuristicOnlyProject));
+    }
+
+    [Fact]
+    public void CanCaptureAppHostInfoDuringBuild_AcceptsSingleTargetAndRejectsMultiTarget()
+    {
+        var singleTargetDir = _workspace.WorkspaceRoot.CreateSubdirectory("SingleTarget");
+        var singleTargetProject = new FileInfo(Path.Combine(singleTargetDir.FullName, "Single.AppHost.csproj"));
+        File.WriteAllText(singleTargetProject.FullName, """
+            <Project Sdk="Aspire.AppHost.Sdk/13.2.0">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+
+        var multiTargetDir = _workspace.WorkspaceRoot.CreateSubdirectory("MultiTarget");
+        var multiTargetProject = new FileInfo(Path.Combine(multiTargetDir.FullName, "Multi.AppHost.csproj"));
+        File.WriteAllText(multiTargetProject.FullName, """
+            <Project Sdk="Aspire.AppHost.Sdk/13.2.0">
+              <PropertyGroup>
+                <TargetFrameworks>net10.0;net9.0</TargetFrameworks>
+              </PropertyGroup>
+            </Project>
+            """);
+
+        Assert.True(DotNetAppHostProject.CanCaptureAppHostInfoDuringBuild(singleTargetProject));
+        Assert.False(DotNetAppHostProject.CanCaptureAppHostInfoDuringBuild(multiTargetProject));
+    }
+
+    [Fact]
+    public async Task RunAsync_SeedsAppHostInfoDuringBuildWithoutSeparateEvaluation()
+    {
+        var appHostFile = new FileInfo(Path.Combine(_workspace.WorkspaceRoot.FullName, "AppHost.csproj"));
+        File.WriteAllText(appHostFile.FullName, """
+            <Project Sdk="Aspire.AppHost.Sdk/13.2.0">
+              <PropertyGroup>
+                <TargetFramework>net10.0</TargetFramework>
+              </PropertyGroup>
+            </Project>
+            """);
+        var appHostCommand = CreateBuiltAppHostCommand("AppHost");
+        var runner = new TestDotNetCliRunner
+        {
+            BuildAsyncCallback = (_, _, buildOptions, _) =>
+            {
+                Assert.NotNull(buildOptions.AppHostInspectionOutputFile);
+                using var json = CreateAppHostInfoJson(runCommand: appHostCommand.FullName);
+                File.WriteAllText(buildOptions.AppHostInspectionOutputFile.FullName, json.RootElement.GetRawText());
+
+                return 0;
+            },
+            GetProjectItemsAndPropertiesAsyncCallback = (_, _, _, _, _) =>
+                throw new InvalidOperationException("Separate MSBuild evaluation must not run when build sidecar output seeded AppHostInfoResolver."),
+            RunAppHostCommandAsyncCallback = (_, command, _, _, _, _, _, _) =>
+            {
+                Assert.Equal(appHostCommand.FullName, command);
+
+                return Task.FromResult(77);
+            }
+        };
+        var project = CreateDotNetAppHostProject(runner);
+
+        var exitCode = await project.RunAsync(new AppHostProjectContext
+        {
+            AppHostFile = appHostFile,
+            WorkingDirectory = _workspace.WorkspaceRoot,
+            IsTestRun = true
+        }, TestContext.Current.CancellationToken);
+
+        Assert.Equal(77, exitCode);
+    }
+
     private DotNetAppHostProject CreateDotNetAppHostProject(
         TestDotNetCliRunner runner,
         LayoutConfiguration? layout = null,
@@ -5155,5 +5268,11 @@ public class DotNetAppHostProjectTests(ITestOutputHelper outputHelper) : IDispos
 
             throw new InvalidOperationException("GetAppHostInfoAsync should not be called in this test.");
         }
+
+        public Task<AppHostProjectInfo?> TryGetCachedAppHostInfoAsync(FileInfo projectFile, CancellationToken cancellationToken)
+            => Task.FromResult<AppHostProjectInfo?>(null);
+
+        public Task SeedFromBuildOutputAsync(FileInfo projectFile, JsonElement inspectionRoot, CancellationToken cancellationToken)
+            => Task.CompletedTask;
     }
 }

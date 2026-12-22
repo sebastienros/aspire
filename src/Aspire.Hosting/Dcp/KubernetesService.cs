@@ -2,10 +2,14 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 using Aspire.Hosting.Diagnostics;
@@ -793,12 +797,26 @@ internal sealed class KubernetesService(ILogger<KubernetesService> logger, IOpti
         return _resiliencePipeline;
     }
 
+    internal async Task PrewarmClientAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            _ = await EnsureKubernetesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // Pre-warming runs concurrently with resource model preparation; if initialization
+            // is interrupted or fails early, regular DCP API calls will retry and surface errors.
+            logger.LogDebug(ex, "Background pre-warming of the DCP Kubernetes client did not complete.");
+        }
+    }
+
     private async Task<KubernetesClientReady> EnsureKubernetesAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         // Return early before waiting for the semaphore if we can.
-        if (_kubernetes != null)
+        if (_kubernetes is not null)
         {
             return new KubernetesClientReady(WaitMilliseconds: 0, Initialized: false);
         }
@@ -811,7 +829,7 @@ internal sealed class KubernetesService(ILogger<KubernetesService> logger, IOpti
         try
         {
             // Second chance shortcut if multiple threads got caught.
-            if (_kubernetes != null)
+            if (_kubernetes is not null)
             {
                 return new KubernetesClientReady(lockWaitMilliseconds, Initialized: false);
             }
@@ -850,7 +868,7 @@ internal sealed class KubernetesService(ILogger<KubernetesService> logger, IOpti
                     KubernetesClientConfiguration config;
                     await using (kubeconfigStream.ConfigureAwait(false))
                     {
-                        config = await KubernetesClientConfiguration.BuildConfigFromConfigFileAsync(kubeconfigStream).ConfigureAwait(false);
+                        config = await BuildKubernetesClientConfigurationAsync(kubeconfigStream, cancellationToken).ConfigureAwait(false);
                     }
                     buildConfigStopwatch.Stop();
                     readStopwatch.Stop();
@@ -873,12 +891,581 @@ internal sealed class KubernetesService(ILogger<KubernetesService> logger, IOpti
                 throw;
             }
             activity.AddKubernetesClientCreated();
+
             return new KubernetesClientReady(lockWaitMilliseconds, Initialized: true);
         }
         finally
         {
             _kubeconfigReadSemaphore.Release();
         }
+    }
+
+    private static async Task<KubernetesClientConfiguration> BuildKubernetesClientConfigurationAsync(Stream kubeconfigStream, CancellationToken cancellationToken)
+    {
+        //KubernetesClientConfiguration.BuildConfigFromConfigFileAsync uses YamlDotNet reflection
+        // deserializers, which incur ~800ms of cold initialization on every AppHost process launch.
+        // Buffer the small kubeconfig file once so we can attempt a strict zero-reflection parse of
+        // DCP's generated single-context kubeconfig shape first, and rewind to BuildConfigFromConfigFileAsync
+        // for any extended, multi-context, or partially written YAML (preserving YamlException/KubeConfigException
+        // retry semantics).
+        const int maxFastPathBytes = 64 * 1024;
+
+        using var buffer = new MemoryStream();
+        await kubeconfigStream.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+
+        if (buffer.Length is > 0 and <= maxFastPathBytes)
+        {
+            var yaml = Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+            if (yaml.Length > 0 && yaml[0] == '\uFEFF')
+            {
+                yaml = yaml[1..];
+            }
+
+            if (TryBuildConfigFromSimpleDcpKubeconfig(yaml, out var fastConfig))
+            {
+                return fastConfig;
+            }
+        }
+
+        buffer.Position = 0;
+
+        return await KubernetesClientConfiguration.BuildConfigFromConfigFileAsync(buffer).ConfigureAwait(false);
+    }
+
+    // Parses the minimal single-cluster / single-context / single-user kubeconfig YAML emitted by
+    // `dcp start-apiserver` (and test servers), for example:
+    //
+    //   apiVersion: v1
+    //   clusters:
+    //   - cluster:
+    //       certificate-authority-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t...
+    //       server: https://127.0.0.1:44649
+    //     name: apiserver_cluster
+    //   contexts:
+    //   - context:
+    //       cluster: apiserver_cluster
+    //       user: apiserver_user
+    //     name: apiserver
+    //   current-context: apiserver
+    //   kind: Config
+    //   users:
+    //   - name: apiserver_user
+    //     user:
+    //       token: nexfyvhjffimyrffaquzuadyzzfhetsx
+    //
+    // Key order inside list items can vary (e.g., `- name: dcp` followed by `cluster:` or
+    // `- cluster:` followed by `name: apiserver_cluster`), and `insecure-skip-tls-verify: true`
+    // may appear instead of or alongside `certificate-authority-data`.
+    // Any unrecognized property, second list entry, escape sequence, block/flow construct, or
+    // incomplete/unterminated line returns false so the caller falls back to YamlDotNet.
+    internal static bool TryBuildConfigFromSimpleDcpKubeconfig(
+        string yaml,
+        [NotNullWhen(true)] out KubernetesClientConfiguration? config)
+    {
+        config = null;
+
+        if (string.IsNullOrWhiteSpace(yaml))
+        {
+            return false;
+        }
+
+        string? apiVersion = null;
+        string? kind = null;
+        string? currentContext = null;
+
+        var clusterCount = 0;
+        string? clusterName = null;
+        string? server = null;
+        string? certificateAuthorityData = null;
+        var skipTlsVerify = false;
+
+        var contextCount = 0;
+        string? contextName = null;
+        string? contextCluster = null;
+        string? contextUser = null;
+        string? contextNamespace = null;
+
+        var userCount = 0;
+        string? userName = null;
+        string? token = null;
+
+        var section = KubeconfigSection.None;
+        var nested = KubeconfigNestedMapping.None;
+        var itemIndent = -1;
+        var nestedIndent = -1;
+
+        foreach (var rawLine in yaml.AsSpan().EnumerateLines())
+        {
+            // YAML forbids tab indentation; delegate anything containing tabs to YamlDotNet.
+            if (rawLine.IndexOf('\t') >= 0)
+            {
+                return false;
+            }
+
+            var indent = 0;
+            while (indent < rawLine.Length && rawLine[indent] == ' ')
+            {
+                indent++;
+            }
+
+            var content = rawLine[indent..].TrimEnd(' ');
+            if (content.IsEmpty || content[0] == '#')
+            {
+                continue;
+            }
+
+            if (content is "---" or "...")
+            {
+                return false;
+            }
+
+            if (indent == 0 && !content.StartsWith("- ", StringComparison.Ordinal) && !content.SequenceEqual("-"))
+            {
+                section = KubeconfigSection.None;
+                nested = KubeconfigNestedMapping.None;
+                itemIndent = -1;
+                nestedIndent = -1;
+
+                if (!TrySplitKeyValue(content, out var topKey, out var topRawValue) ||
+                    !TryParseSimpleYamlScalar(topRawValue, out var topValue))
+                {
+                    return false;
+                }
+
+                switch (topKey)
+                {
+                    case "apiVersion":
+                        apiVersion = topValue;
+                        break;
+                    case "kind":
+                        kind = topValue;
+                        break;
+                    case "current-context":
+                        currentContext = topValue;
+                        break;
+                    case "preferences":
+                        if (topValue.Length > 0 && topRawValue.Trim() is not "{}")
+                        {
+                            return false;
+                        }
+                        break;
+                    case "clusters":
+                        if (topValue.Length != 0)
+                        {
+                            return false;
+                        }
+                        section = KubeconfigSection.Clusters;
+                        break;
+                    case "contexts":
+                        if (topValue.Length != 0)
+                        {
+                            return false;
+                        }
+                        section = KubeconfigSection.Contexts;
+                        break;
+                    case "users":
+                        if (topValue.Length != 0)
+                        {
+                            return false;
+                        }
+                        section = KubeconfigSection.Users;
+                        break;
+                    default:
+                        return false;
+                }
+
+                continue;
+            }
+
+            if (section == KubeconfigSection.None)
+            {
+                return false;
+            }
+
+            var isListEntry = content.SequenceEqual("-") || content.StartsWith("- ", StringComparison.Ordinal);
+            if (isListEntry)
+            {
+                nested = KubeconfigNestedMapping.None;
+                nestedIndent = -1;
+                itemIndent = indent + 2;
+
+                switch (section)
+                {
+                    case KubeconfigSection.Clusters when ++clusterCount > 1:
+                    case KubeconfigSection.Contexts when ++contextCount > 1:
+                    case KubeconfigSection.Users when ++userCount > 1:
+                        return false;
+                }
+
+                if (content.SequenceEqual("-"))
+                {
+                    continue;
+                }
+
+                content = content[2..];
+                var extraSpaces = 0;
+                while (extraSpaces < content.Length && content[extraSpaces] == ' ')
+                {
+                    extraSpaces++;
+                }
+                itemIndent += extraSpaces;
+                content = content[extraSpaces..];
+            }
+            else if (itemIndent < 0 || indent < itemIndent)
+            {
+                return false;
+            }
+
+            if (!isListEntry && indent == itemIndent)
+            {
+                nested = KubeconfigNestedMapping.None;
+                nestedIndent = -1;
+            }
+
+            if (!TrySplitKeyValue(content, out var key, out var rawValue))
+            {
+                return false;
+            }
+
+            if (isListEntry || indent == itemIndent)
+            {
+                if (!TryParseSimpleYamlScalar(rawValue, out var itemValue))
+                {
+                    return false;
+                }
+
+                switch (section)
+                {
+                    case KubeconfigSection.Clusters:
+                        if (key.SequenceEqual("name"))
+                        {
+                            clusterName = itemValue;
+                        }
+                        else if (key.SequenceEqual("cluster") && itemValue.Length == 0)
+                        {
+                            nested = KubeconfigNestedMapping.Cluster;
+                        }
+                        else
+                        {
+                            return false;
+                        }
+                        break;
+
+                    case KubeconfigSection.Contexts:
+                        if (key.SequenceEqual("name"))
+                        {
+                            contextName = itemValue;
+                        }
+                        else if (key.SequenceEqual("context") && itemValue.Length == 0)
+                        {
+                            nested = KubeconfigNestedMapping.Context;
+                        }
+                        else
+                        {
+                            return false;
+                        }
+                        break;
+
+                    case KubeconfigSection.Users:
+                        if (key.SequenceEqual("name"))
+                        {
+                            userName = itemValue;
+                        }
+                        else if (key.SequenceEqual("user") && itemValue.Length == 0)
+                        {
+                            nested = KubeconfigNestedMapping.User;
+                        }
+                        else
+                        {
+                            return false;
+                        }
+                        break;
+
+                    default:
+                        return false;
+                }
+
+                continue;
+            }
+
+            if (nested == KubeconfigNestedMapping.None || indent <= itemIndent)
+            {
+                return false;
+            }
+
+            if (nestedIndent < 0)
+            {
+                nestedIndent = indent;
+            }
+            else if (indent != nestedIndent)
+            {
+                return false;
+            }
+
+            if (!TryParseSimpleYamlScalar(rawValue, out var nestedValue))
+            {
+                return false;
+            }
+
+            switch (nested)
+            {
+                case KubeconfigNestedMapping.Cluster:
+                    if (key.SequenceEqual("server"))
+                    {
+                        server = nestedValue;
+                    }
+                    else if (key.SequenceEqual("certificate-authority-data"))
+                    {
+                        certificateAuthorityData = nestedValue;
+                    }
+                    else if (key.SequenceEqual("insecure-skip-tls-verify"))
+                    {
+                        if (!bool.TryParse(nestedValue, out skipTlsVerify))
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                    break;
+
+                case KubeconfigNestedMapping.Context:
+                    if (key.SequenceEqual("cluster"))
+                    {
+                        contextCluster = nestedValue;
+                    }
+                    else if (key.SequenceEqual("user"))
+                    {
+                        contextUser = nestedValue;
+                    }
+                    else if (key.SequenceEqual("namespace"))
+                    {
+                        contextNamespace = nestedValue;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                    break;
+
+                case KubeconfigNestedMapping.User:
+                    if (key.SequenceEqual("token"))
+                    {
+                        token = nestedValue;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                    break;
+
+                default:
+                    return false;
+            }
+        }
+
+        if (!string.Equals(apiVersion, "v1", StringComparison.Ordinal) ||
+            !string.Equals(kind, "Config", StringComparison.Ordinal) ||
+            clusterCount != 1 ||
+            contextCount != 1 ||
+            userCount != 1 ||
+            string.IsNullOrEmpty(currentContext) ||
+            string.IsNullOrEmpty(clusterName) ||
+            string.IsNullOrEmpty(contextName) ||
+            string.IsNullOrEmpty(userName) ||
+            string.IsNullOrEmpty(server) ||
+            string.IsNullOrEmpty(token) ||
+            !string.Equals(currentContext, contextName, StringComparison.Ordinal) ||
+            !string.Equals(contextCluster, clusterName, StringComparison.Ordinal) ||
+            !string.Equals(contextUser, userName, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!Uri.TryCreate(server, UriKind.Absolute, out var serverUri) ||
+            (serverUri.Scheme != Uri.UriSchemeHttps && serverUri.Scheme != Uri.UriSchemeHttp))
+        {
+            return false;
+        }
+
+        X509Certificate2Collection? sslCaCerts = null;
+        if (!string.IsNullOrEmpty(certificateAuthorityData))
+        {
+            if (!TryLoadCaCertificates(certificateAuthorityData, out sslCaCerts))
+            {
+                return false;
+            }
+        }
+
+        config = new KubernetesClientConfiguration
+        {
+            Host = server,
+            AccessToken = token,
+            SkipTlsVerify = skipTlsVerify,
+            Namespace = string.IsNullOrEmpty(contextNamespace) ? null : contextNamespace,
+            SslCaCerts = sslCaCerts,
+        };
+
+        return true;
+    }
+
+    private static bool TrySplitKeyValue(ReadOnlySpan<char> line, out ReadOnlySpan<char> key, out ReadOnlySpan<char> rawValue)
+    {
+        var colonIndex = line.IndexOf(':');
+        if (colonIndex <= 0)
+        {
+            key = default;
+            rawValue = default;
+
+            return false;
+        }
+
+        var afterColon = line[(colonIndex + 1)..];
+        if (!afterColon.IsEmpty && afterColon[0] != ' ')
+        {
+            // In YAML mapping entries, ':' must be followed by whitespace or end-of-line.
+            key = default;
+            rawValue = default;
+
+            return false;
+        }
+
+        key = line[..colonIndex].TrimEnd(' ');
+        if (key.IsEmpty || key.IndexOfAny(' ', '"', '\'') >= 0)
+        {
+            key = default;
+            rawValue = default;
+
+            return false;
+        }
+
+        rawValue = afterColon.Trim(' ');
+
+        return true;
+    }
+
+    private static bool TryParseSimpleYamlScalar(ReadOnlySpan<char> raw, out string value)
+    {
+        value = string.Empty;
+        if (raw.IsEmpty)
+        {
+            return true;
+        }
+
+        if (raw[0] == '"')
+        {
+            if (raw.Length < 2 || raw[^1] != '"')
+            {
+                return false;
+            }
+
+            var inner = raw[1..^1];
+            // Delegate escape sequences or embedded quotes to YamlDotNet.
+            if (inner.IndexOfAny('\\', '"') >= 0)
+            {
+                return false;
+            }
+
+            value = inner.ToString();
+
+            return true;
+        }
+
+        if (raw[0] == '\'')
+        {
+            if (raw.Length < 2 || raw[^1] != '\'')
+            {
+                return false;
+            }
+
+            var inner = raw[1..^1];
+            if (inner.IndexOf('\'') >= 0)
+            {
+                return false;
+            }
+
+            value = inner.ToString();
+
+            return true;
+        }
+
+        // Reject YAML flow/block/anchor/tag indicators and trailing inline comments.
+        if (raw[0] is '{' or '[' or '&' or '*' or '!' or '|' or '>' or '%' or '@' or '`' ||
+            raw.Contains(" #".AsSpan(), StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        value = raw.ToString();
+
+        return true;
+    }
+
+    private static bool TryLoadCaCertificates(
+        string base64CertificateAuthorityData,
+        [NotNullWhen(true)] out X509Certificate2Collection? certificates)
+    {
+        certificates = null;
+
+        byte[] rawBytes;
+        try
+        {
+            rawBytes = Convert.FromBase64String(base64CertificateAuthorityData);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        if (rawBytes.Length == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            var collection = new X509Certificate2Collection();
+            var pemCandidate = Encoding.UTF8.GetString(rawBytes);
+            if (pemCandidate.Contains("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal))
+            {
+                collection.ImportFromPem(pemCandidate);
+            }
+            else
+            {
+                collection.Add(X509CertificateLoader.LoadCertificate(rawBytes));
+            }
+
+            if (collection.Count == 0)
+            {
+                return false;
+            }
+
+            certificates = collection;
+
+            return true;
+        }
+        catch (CryptographicException)
+        {
+            return false;
+        }
+    }
+
+    private enum KubeconfigSection
+    {
+        None,
+        Clusters,
+        Contexts,
+        Users,
+    }
+
+    private enum KubeconfigNestedMapping
+    {
+        None,
+        Cluster,
+        Context,
+        User,
     }
 
     private readonly record struct KubernetesClientReady(long WaitMilliseconds, bool Initialized);

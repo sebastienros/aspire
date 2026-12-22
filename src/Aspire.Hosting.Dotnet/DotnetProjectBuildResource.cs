@@ -1,7 +1,9 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+using System.Collections;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.IO.Hashing;
 using System.Text;
 using System.Xml;
@@ -9,6 +11,7 @@ using System.Xml.Linq;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Utils;
 using Aspire.Shared;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -20,15 +23,63 @@ namespace Aspire.Hosting.Dotnet;
 internal sealed class DotnetProjectBuildResource : ExecutableResource, IDisposable
 {
     private const string BuildLogsDirectoryName = "logs";
+    private const string RunPropertiesDirectoryName = "run-properties";
+    private const string RunPropertiesTargetsFileName = "_aspire-run-properties.targets";
+    private const string CustomAfterMicrosoftCommonTargetsName = "CustomAfterMicrosoftCommonTargets";
+    private const string RunPropertiesDirectoryPropertyName = "_AspireRunPropertiesDirectory";
+
+    // Backdate the injected targets file so MSBuild's $(MSBuildAllProjects) up-to-date check
+    // never treats it as newer than compiled project outputs.
+    private static readonly DateTime s_runPropertiesTargetsLastWriteTimeUtc = new(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    // Imported through CustomAfterMicrosoftCommonTargets at the end of Microsoft.Common.CurrentVersion.targets.
+    // Preserves the default Custom.After.Microsoft.Common.targets extension point when present, and after Build
+    // runs ComputeRunArguments on the already-loaded project instance so custom BeforeTargets/AfterTargets on
+    // Build and ComputeRunArguments observe the exact same target ordering as a post-build evaluation.
+    private const string RunPropertiesTargetsContent =
+        """
+        <Project>
+          <Import Project="$(MSBuildExtensionsPath)\v$(MSBuildToolsVersion)\Custom.After.Microsoft.Common.targets" Condition="Exists('$(MSBuildExtensionsPath)\v$(MSBuildToolsVersion)\Custom.After.Microsoft.Common.targets')" />
+          <Target Name="_AspireCaptureRunProperties"
+                  AfterTargets="Build"
+                  DependsOnTargets="ComputeRunArguments"
+                  Condition="'$(_AspireRunPropertiesDirectory)' != '' and '$(IsCrossTargetingBuild)' != 'true'">
+            <PropertyGroup>
+              <_AspireRunPropFile>$(_AspireRunPropertiesDirectory)/$([System.Guid]::NewGuid().ToString('N')).txt</_AspireRunPropFile>
+              <_AspireLine0>Project=$(MSBuildProjectFullPath.Replace('%', '%2525').Replace('&#x0D;', '%250D').Replace('&#x0A;', '%250A'))</_AspireLine0>
+              <_AspireLine1>RunCommand=$(RunCommand.Replace('%', '%2525').Replace('&#x0D;', '%250D').Replace('&#x0A;', '%250A'))</_AspireLine1>
+              <_AspireLine2>RunArguments=$(RunArguments.Replace('%', '%2525').Replace('&#x0D;', '%250D').Replace('&#x0A;', '%250A'))</_AspireLine2>
+              <_AspireLine3>RunWorkingDirectory=$(RunWorkingDirectory.Replace('%', '%2525').Replace('&#x0D;', '%250D').Replace('&#x0A;', '%250A'))</_AspireLine3>
+              <_AspireLine4>TargetPath=$(TargetPath.Replace('%', '%2525').Replace('&#x0D;', '%250D').Replace('&#x0A;', '%250A'))</_AspireLine4>
+              <_AspireLine5>UseAppHost=$(UseAppHost.Replace('%', '%2525').Replace('&#x0D;', '%250D').Replace('&#x0A;', '%250A'))</_AspireLine5>
+            </PropertyGroup>
+            <ItemGroup>
+              <_AspireRunPropLines Include="$([MSBuild]::Escape('$(_AspireLine0)'))" />
+              <_AspireRunPropLines Include="$([MSBuild]::Escape('$(_AspireLine1)'))" />
+              <_AspireRunPropLines Include="$([MSBuild]::Escape('$(_AspireLine2)'))" />
+              <_AspireRunPropLines Include="$([MSBuild]::Escape('$(_AspireLine3)'))" />
+              <_AspireRunPropLines Include="$([MSBuild]::Escape('$(_AspireLine4)'))" />
+              <_AspireRunPropLines Include="$([MSBuild]::Escape('$(_AspireLine5)'))" />
+            </ItemGroup>
+            <WriteLinesToFile File="$(_AspireRunPropFile)" Lines="@(_AspireRunPropLines)" Overwrite="true" Encoding="UTF-8" ContinueOnError="WarnAndContinue" />
+          </Target>
+        </Project>
+        """;
 
     private readonly object _lock = new();
     private readonly List<string> _projectPaths = [];
     private readonly Dictionary<string, string> _projectPathsByIdentity = new(StringComparer.Ordinal);
     private readonly DotnetProjectBuildArtifactManager _artifactManager;
+    private readonly List<string> _runPropertiesAttemptDirectories = [];
     private bool _buildProjectGenerationStarted;
     private bool _restoreProjectsIndividually;
     private string? _buildConfiguration;
     private string? _directProjectPath;
+    private int _runPropertiesAttempt;
+    private string? _activeRunPropertiesTargetsPath;
+    private string? _activeRunPropertiesDirectory;
+    private Dictionary<string, DotnetProjectRunProperties>? _capturedRunProperties;
+    private bool _capturedRunPropertiesLoaded;
 
     internal DotnetProjectBuildResource(
         string name,
@@ -332,9 +383,202 @@ internal sealed class DotnetProjectBuildResource : ExecutableResource, IDisposab
         }
     }
 
+    internal void BeginRunPropertiesCaptureAttempt(ILogger logger)
+    {
+        lock (_lock)
+        {
+            _capturedRunProperties = null;
+            _capturedRunPropertiesLoaded = false;
+            _activeRunPropertiesTargetsPath = null;
+            _activeRunPropertiesDirectory = null;
+
+            if (_directProjectPath?.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                return;
+            }
+
+            try
+            {
+                var rootDirectory = Path.Combine(BuildDirectory, RunPropertiesDirectoryName);
+                Directory.CreateDirectory(rootDirectory);
+
+                var targetsPath = Path.Combine(rootDirectory, RunPropertiesTargetsFileName);
+                if (!File.Exists(targetsPath))
+                {
+                    var tempTargetsPath = Path.Combine(rootDirectory, $"{RunPropertiesTargetsFileName}.{Guid.NewGuid():N}.tmp");
+                    File.WriteAllText(tempTargetsPath, RunPropertiesTargetsContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                    File.SetLastWriteTimeUtc(tempTargetsPath, s_runPropertiesTargetsLastWriteTimeUtc);
+                    File.Move(tempTargetsPath, targetsPath, overwrite: true);
+                    File.SetLastWriteTimeUtc(targetsPath, s_runPropertiesTargetsLastWriteTimeUtc);
+                }
+
+                var attempt = ++_runPropertiesAttempt;
+                var attemptDirectory = Path.Combine(rootDirectory, $"{Environment.ProcessId}.{Name}.{attempt}");
+                Directory.CreateDirectory(attemptDirectory);
+                _runPropertiesAttemptDirectories.Add(attemptDirectory);
+
+                _activeRunPropertiesTargetsPath = targetsPath;
+                _activeRunPropertiesDirectory = attemptDirectory;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                logger.LogDebug(ex, "Could not prepare sidecar run-properties capture for '{ResourceName}'. Falling back to post-build MSBuild query.", Name);
+            }
+        }
+    }
+
+    internal void ApplyRunPropertiesCaptureEnvironment(EnvironmentCallbackContext context)
+    {
+        // Only inject the MSBuild capture hook when DCP is actively launching this build resource.
+        // Standalone EnvironmentVariableEvaluator probes in model tests inspect the user-configured
+        // build environment before DCP starts the resource and expect no internal hooks in that map.
+        var notifications = context.ExecutionContext.Services.GetService<ResourceNotificationService>();
+        if (notifications is null ||
+            !notifications.TryGetCurrentState(Name, out var resourceState) ||
+            !ReferenceEquals(resourceState.Resource, this) ||
+            resourceState.Snapshot.State?.Text != KnownResourceStates.Starting)
+        {
+            return;
+        }
+
+        string? targetsPath;
+        string? outputDirectory;
+        lock (_lock)
+        {
+            targetsPath = _activeRunPropertiesTargetsPath;
+            outputDirectory = _activeRunPropertiesDirectory;
+        }
+
+        if (targetsPath is null || outputDirectory is null)
+        {
+            return;
+        }
+
+        // Respect any user-supplied CustomAfterMicrosoftCommonTargets in either the resolved build
+        // environment or the ambient process environment so custom MSBuild hooks are never clobbered.
+        foreach (var existingKey in context.EnvironmentVariables.Keys)
+        {
+            if (string.Equals(existingKey, CustomAfterMicrosoftCommonTargetsName, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        if (HasAmbientCustomAfterMicrosoftCommonTargets())
+        {
+            return;
+        }
+
+        context.EnvironmentVariables[CustomAfterMicrosoftCommonTargetsName] = targetsPath;
+        context.EnvironmentVariables[RunPropertiesDirectoryPropertyName] = outputDirectory;
+    }
+
+    internal bool TryGetCapturedRunProperties(
+        string projectPath,
+        [NotNullWhen(true)] out DotnetProjectRunProperties? runProperties)
+    {
+        runProperties = null;
+
+        lock (_lock)
+        {
+            if (_activeRunPropertiesDirectory is not { } directory)
+            {
+                return false;
+            }
+
+            if (!_capturedRunPropertiesLoaded)
+            {
+                _capturedRunPropertiesLoaded = true;
+                var map = new Dictionary<string, DotnetProjectRunProperties>(StringComparers.FileSystemPath);
+
+                try
+                {
+                    if (Directory.Exists(directory))
+                    {
+                        foreach (var file in Directory.EnumerateFiles(directory, "*.txt"))
+                        {
+                            if (!DotnetProjectRunPropertiesResolver.TryParseCapturedPropertiesFile(
+                                    file,
+                                    out var capturedProjectPath,
+                                    out var parsedProperties))
+                            {
+                                continue;
+                            }
+
+                            map[capturedProjectPath] = parsedProperties;
+                            map[PathNormalizer.ResolveToFilesystemPath(capturedProjectPath)] = parsedProperties;
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Fall back to post-build MSBuild evaluation if reading captured files fails.
+                }
+
+                _capturedRunProperties = map;
+            }
+
+            if (_capturedRunProperties is null || _capturedRunProperties.Count == 0)
+            {
+                return false;
+            }
+
+            var fullPath = Path.GetFullPath(projectPath);
+            if (_capturedRunProperties.TryGetValue(fullPath, out runProperties))
+            {
+                return true;
+            }
+
+            return _capturedRunProperties.TryGetValue(PathNormalizer.ResolveToFilesystemPath(fullPath), out runProperties);
+        }
+    }
+
+    private static bool HasAmbientCustomAfterMicrosoftCommonTargets()
+    {
+        if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(CustomAfterMicrosoftCommonTargetsName)))
+        {
+            return true;
+        }
+
+        foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
+        {
+            if (entry.Key is string key &&
+                string.Equals(key, CustomAfterMicrosoftCommonTargetsName, StringComparison.OrdinalIgnoreCase) &&
+                entry.Value is string value &&
+                !string.IsNullOrWhiteSpace(value))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
+        string[] attemptDirectories;
+        lock (_lock)
+        {
+            attemptDirectories = [.. _runPropertiesAttemptDirectories];
+            _runPropertiesAttemptDirectories.Clear();
+        }
+
+        foreach (var directory in attemptDirectories)
+        {
+            try
+            {
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Best-effort cleanup of intermediate run-properties sidecar files.
+            }
+        }
+
         _artifactManager.Dispose();
     }
 

@@ -19,6 +19,17 @@ internal class ResourceHealthCheckService(ILogger<ResourceHealthCheckService> lo
     internal TimeSpan HealthyHealthCheckInterval { get; set; } = TimeSpan.FromSeconds(30);
     internal TimeSpan NonHealthyHealthCheckStepInterval { get; set; } = TimeSpan.FromSeconds(1);
 
+    // Newly started processes and containers enter Running before their network listener finishes
+    // binding, so the very first health check at t=0 commonly fails even when the resource is ready
+    // 100-300ms later. Probe quickly a few times during initial startup before stepping into the
+    // multi-second linear backoff.
+    private static readonly TimeSpan[] s_initialStartupRetryIntervals =
+    [
+        TimeSpan.FromMilliseconds(100),
+        TimeSpan.FromMilliseconds(200),
+        TimeSpan.FromMilliseconds(400),
+    ];
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try
@@ -135,6 +146,7 @@ internal class ResourceHealthCheckService(ILogger<ResourceHealthCheckService> lo
 
         var lastHealthCheckTimestamp = 0L;
         var lastDelayInterrupted = false;
+        var lastPlannedDelay = TimeSpan.FromSeconds(1);
         var resourceReadyEventFired = false;
         var nonHealthyReportCount = 0;
         ResourceEvent? currentEvent = null;
@@ -143,9 +155,13 @@ internal class ResourceHealthCheckService(ILogger<ResourceHealthCheckService> lo
         {
             try
             {
-                // If the delay was interrupted after less than a second then delay again.
-                // This prevents health checks from being called too frequently.
-                if (lastDelayInterrupted && TimeSpan.FromSeconds(1) - timeProvider.GetElapsedTime(lastHealthCheckTimestamp) is { Ticks: > 0 } delay)
+                // If the delay was interrupted early (for example by our own health-report snapshot
+                // update) then finish waiting up to the active throttle window (at most 1s, or the
+                // fast initial startup probe interval when smaller) so health checks aren't spammed.
+                var minCheckSpacing = lastPlannedDelay < TimeSpan.FromSeconds(1)
+                    ? lastPlannedDelay
+                    : TimeSpan.FromSeconds(1);
+                if (lastDelayInterrupted && minCheckSpacing - timeProvider.GetElapsedTime(lastHealthCheckTimestamp) is { Ticks: > 0 } delay)
                 {
                     await state.DelayAsync(currentEvent: null, delay, cancellationToken).ConfigureAwait(false);
                     continue;
@@ -219,16 +235,40 @@ internal class ResourceHealthCheckService(ILogger<ResourceHealthCheckService> lo
 
             lastHealthCheckTimestamp = timeProvider.GetTimestamp();
 
-            // Long delay if the resource is healthy.
-            // Non-heathy delay increases with each consecutive non-healthy report.
-            var delayInterval = nonHealthyReportCount == 0
-                ? HealthyHealthCheckInterval
-                : NonHealthyHealthCheckStepInterval * Math.Min(5, nonHealthyReportCount);
+            var delayInterval = GetNextDelayInterval(nonHealthyReportCount, resourceReadyEventFired);
+            lastPlannedDelay = delayInterval;
 
             logger.LogTrace("Resource '{ResourceName}' health check monitoring loop starting delay of {DelayInterval}.", resource.Name, delayInterval);
 
             lastDelayInterrupted = await state.DelayAsync(currentEvent, delayInterval, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    private TimeSpan GetNextDelayInterval(int nonHealthyReportCount, bool hasReachedInitialReadyState)
+    {
+        if (nonHealthyReportCount == 0)
+        {
+            return HealthyHealthCheckInterval;
+        }
+
+        var fastProbeCount = 0;
+        if (!hasReachedInitialReadyState)
+        {
+            while (fastProbeCount < s_initialStartupRetryIntervals.Length &&
+                   s_initialStartupRetryIntervals[fastProbeCount] < NonHealthyHealthCheckStepInterval)
+            {
+                fastProbeCount++;
+            }
+
+            if (nonHealthyReportCount <= fastProbeCount)
+            {
+                return s_initialStartupRetryIntervals[nonHealthyReportCount - 1];
+            }
+        }
+
+        var stepMultiplier = Math.Min(5, nonHealthyReportCount - fastProbeCount);
+
+        return NonHealthyHealthCheckStepInterval * stepMultiplier;
     }
 
     private static bool ContainsAnyHealthReportChange(HealthReport report, ImmutableArray<HealthReportSnapshot> latestHealthReportSnapshots)

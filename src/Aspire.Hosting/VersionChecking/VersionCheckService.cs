@@ -30,11 +30,12 @@ internal sealed class VersionCheckService : BackgroundService
     private readonly TimeProvider _timeProvider;
     private readonly SemVersion? _appHostVersion;
     private readonly IUserSecretsManager _userSecretsManager;
+    private readonly IHostApplicationLifetime _hostApplicationLifetime;
 
     public VersionCheckService(IInteractionService interactionService, ILogger<VersionCheckService> logger,
         IConfiguration configuration, DistributedApplicationOptions options, IPackageFetcher packageFetcher,
         DistributedApplicationExecutionContext executionContext, TimeProvider timeProvider, IPackageVersionProvider packageVersionProvider,
-        IUserSecretsManager userSecretsManager)
+        IUserSecretsManager userSecretsManager, IHostApplicationLifetime hostApplicationLifetime)
     {
         _interactionService = interactionService;
         _logger = logger;
@@ -44,6 +45,7 @@ internal sealed class VersionCheckService : BackgroundService
         _executionContext = executionContext;
         _timeProvider = timeProvider;
         _userSecretsManager = userSecretsManager;
+        _hostApplicationLifetime = hostApplicationLifetime;
 
         _appHostVersion = packageVersionProvider.GetPackageVersion();
     }
@@ -57,7 +59,7 @@ internal sealed class VersionCheckService : BackgroundService
             return;
         }
 
-        if (_appHostVersion == null)
+        if (_appHostVersion is null)
         {
             _logger.LogDebug("App host version is not available, skipping version check.");
             return;
@@ -65,6 +67,10 @@ internal sealed class VersionCheckService : BackgroundService
 
         try
         {
+            // Defer spawning `dotnet package search` until Host.StartAsync completes so background
+            // NuGet search does not contend with DCP, backchannel, and Dashboard startup.
+            await WaitForApplicationStartedAsync(stoppingToken).ConfigureAwait(false);
+
             await CheckForLatestAsync(stoppingToken).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -75,6 +81,20 @@ internal sealed class VersionCheckService : BackgroundService
                 _logger.LogDebug(ex, "Error checking for latest version.");
             }
         }
+    }
+
+    private async Task WaitForApplicationStartedAsync(CancellationToken stoppingToken)
+    {
+        if (_hostApplicationLifetime.ApplicationStarted.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var startedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var startedRegistration = _hostApplicationLifetime.ApplicationStarted.Register(
+            static state => ((TaskCompletionSource)state!).TrySetResult(),
+            startedTcs);
+        await startedTcs.Task.WaitAsync(stoppingToken).ConfigureAwait(false);
     }
 
     private async Task CheckForLatestAsync(CancellationToken cancellationToken)

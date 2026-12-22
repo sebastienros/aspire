@@ -68,8 +68,14 @@ internal sealed class DotnetProjectMetadata(string projectPath, string? buildCon
     public ProjectBuildTarget? BuildTarget =>
         Volatile.Read(ref _buildTarget);
 
-    internal DotnetProjectRunPropertiesResolverCallback RunPropertiesResolver { get; set; } =
+    internal static DotnetProjectRunPropertiesResolverCallback DefaultRunPropertiesResolver { get; } =
         DotnetProjectRunPropertiesResolver.ResolveAsync;
+
+    internal DotnetProjectRunPropertiesResolverCallback RunPropertiesResolver { get; set; } =
+        DefaultRunPropertiesResolver;
+
+    internal bool UsesDefaultRunPropertiesResolver =>
+        ReferenceEquals(RunPropertiesResolver, DefaultRunPropertiesResolver);
 
     internal void ValidateProjectPath()
     {

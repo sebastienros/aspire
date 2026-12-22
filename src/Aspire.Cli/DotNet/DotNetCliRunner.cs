@@ -103,6 +103,11 @@ internal sealed record DotNetCliOptions : ChildProcessOptions
     public bool SuppressLogging { get; init; }
 
     /// <summary>
+    /// Optional sidecar file path for capturing MSBuild AppHost inspection properties and items during <c>dotnet build</c>.
+    /// </summary>
+    public FileInfo? AppHostInspectionOutputFile { get; init; }
+
+    /// <summary>
     /// Invoked after an extension-owned AppHost launch, including any build performed by the extension.
     /// </summary>
     public Func<Task>? ExtensionAppHostLaunchCompletedAsync { get; init; }
@@ -1300,10 +1305,31 @@ internal sealed class DotNetCliRunner(
             cliArgs = [.. cliArgs, "-noAutoResponse"];
         }
 
+        if (options.AppHostInspectionOutputFile is { } inspectionOutputFile)
+        {
+            // Capture AppHost inspection properties and items in a sidecar JSON file during the build
+            // so `aspire start` / `aspire run` does not need a separate MSBuild evaluation process after
+            // restore generates obj/project.assets.json. `-getResultOutputFile` writes the JSON payload
+            // directly to disk while keeping normal build diagnostics on stdout/stderr.
+            cliArgs =
+            [
+                .. cliArgs,
+                $"-t:Build;{string.Join(";", Projects.AppHostInfoResolver.InspectionTargets)}",
+                $"-getProperty:MSBuildVersion,{string.Join(",", Projects.AppHostInfoResolver.InspectionProperties)}",
+                $"-getItem:{string.Join(",", Projects.AppHostInfoResolver.InspectionItems)}",
+                $"-getResultOutputFile:{inspectionOutputFile.FullName}"
+            ];
+        }
+
         // File-based AppHosts derive their RunCommand during build. Persist suppression into that
         // generated command so the later dotnet run --no-build cannot recursively invoke Aspire CLI.
         var buildEnvironment = env?.ToDictionary() ?? new Dictionary<string, string>();
         buildEnvironment[KnownConfigNames.SuppressCliRunHook] = "true";
+        if (options.AppHostInspectionOutputFile is not null)
+        {
+            buildEnvironment[KnownConfigNames.DotnetCliTelemetryOptOut] = "1";
+            buildEnvironment[KnownConfigNames.DotnetCliWorkloadUpdateNotifyDisable] = "1";
+        }
 
         return await ExecuteAsync(
             args: cliArgs,

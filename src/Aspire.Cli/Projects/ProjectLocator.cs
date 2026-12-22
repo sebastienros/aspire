@@ -101,6 +101,14 @@ internal interface IProjectLocator
     Task<AppHostProjectSearchResult> UseOrFindAppHostProjectFileAsync(FileInfo? projectFile, MultipleAppHostProjectsFoundBehavior multipleAppHostProjectsFoundBehavior, bool createSettingsFile, bool displayProgress, CancellationToken cancellationToken = default)
         => UseOrFindAppHostProjectFileAsync(projectFile, multipleAppHostProjectsFoundBehavior, createSettingsFile, cancellationToken);
 
+    Task<AppHostProjectSearchResult> UseOrFindAppHostProjectFileForLaunchAsync(
+        FileInfo? projectFile,
+        MultipleAppHostProjectsFoundBehavior multipleAppHostProjectsFoundBehavior,
+        bool createSettingsFile,
+        bool deferMsBuildEvaluationUntilBuild,
+        CancellationToken cancellationToken = default)
+        => UseOrFindAppHostProjectFileAsync(projectFile, multipleAppHostProjectsFoundBehavior, createSettingsFile, cancellationToken);
+
     Task<FileInfo?> UseOrFindAppHostProjectFileAsync(FileInfo? projectFile, bool createSettingsFile, CancellationToken cancellationToken);
 
     /// <summary>
@@ -184,7 +192,7 @@ internal sealed class ProjectLocator(
     {
         var allCandidates = await FindAppHostProjectFilesAsync(
             searchDirectory, stopAfterMultipleBuildableAppHosts: false, displayProgress: false, scope, maxDepth,
-            candidateWriter: null, onDirectoryEnumerated: null, skipValidation: false, cancellationToken);
+            candidateWriter: null, onDirectoryEnumerated: null, skipValidation: false, deferMsBuildEvaluationUntilBuild: false, cancellationToken);
         var candidates = allCandidates.BuildableAppHost.Concat(allCandidates.UnbuildableSuspectedAppHostProjects).ToList();
         candidates.Sort((x, y) => string.Compare(x.AppHostFile.FullName, y.AppHostFile.FullName, StringComparison.Ordinal));
         return candidates;
@@ -243,7 +251,7 @@ internal sealed class ProjectLocator(
         {
             await FindAppHostProjectFilesAsync(
                 searchDirectory, stopAfterMultipleBuildableAppHosts: false, displayProgress: false,
-                scope, maxDepth: null, candidateWriter, onDirectoryEnumerated, skipValidation: false, cancellationToken).ConfigureAwait(false);
+                scope, maxDepth: null, candidateWriter, onDirectoryEnumerated, skipValidation: false, deferMsBuildEvaluationUntilBuild: false, cancellationToken).ConfigureAwait(false);
             candidateWriter.TryComplete();
         }
         catch (Exception ex)
@@ -280,7 +288,7 @@ internal sealed class ProjectLocator(
         {
             var results = await FindAppHostProjectFilesAsync(
                 searchDirectory, stopAfterMultipleBuildableAppHosts: false, displayProgress: false,
-                scope, maxDepth, candidateWriter: null, onDirectoryEnumerated: null, skipValidation: true, cancellationToken);
+                scope, maxDepth, candidateWriter: null, onDirectoryEnumerated: null, skipValidation: true, deferMsBuildEvaluationUntilBuild: false, cancellationToken);
             return results.BuildableAppHost.Select(candidate => candidate.AppHostFile).ToList();
         }
 
@@ -304,6 +312,11 @@ internal sealed class ProjectLocator(
         return await FindAppHostProjectFilesAsync(new DirectoryInfo(searchDirectory), AppHostDiscoveryScope.AllFiles, cancellationToken, skipValidation);
     }
 
+    private static bool CanUseStaticLaunchValidation(FileInfo candidateFile, IAppHostProject handler, bool deferMsBuildEvaluationUntilBuild)
+        => deferMsBuildEvaluationUntilBuild
+            && handler is DotNetAppHostProject { IsUnsupported: false }
+            && AppHostCandidateValidation.IsExistingAppHost(candidateFile, DotNetAppHostProject.HasUnambiguousStaticAppHostDeclaration);
+
     private async Task<(List<AppHostProjectCandidate> BuildableAppHost, List<AppHostProjectCandidate> UnbuildableSuspectedAppHostProjects, List<FileInfo> UnsupportedProjects)> FindAppHostProjectFilesAsync(
         DirectoryInfo searchDirectory,
         bool stopAfterMultipleBuildableAppHosts,
@@ -313,6 +326,7 @@ internal sealed class ProjectLocator(
         ChannelWriter<AppHostProjectCandidate>? candidateWriter,
         Action<int>? onDirectoryEnumerated,
         bool skipValidation,
+        bool deferMsBuildEvaluationUntilBuild,
         CancellationToken cancellationToken)
     {
         using var activity = telemetry.StartDiagnosticActivity();
@@ -425,7 +439,9 @@ internal sealed class ProjectLocator(
 
                     var validationResult = skipValidation
                         ? new AppHostValidationResult(IsValid: true)
-                        : await handler.ValidateExistingAppHostAsync(candidateFile, logger, ct);
+                        : CanUseStaticLaunchValidation(candidateFile, handler, deferMsBuildEvaluationUntilBuild)
+                            ? new AppHostValidationResult(IsValid: true)
+                            : await handler.ValidateExistingAppHostAsync(candidateFile, logger, ct);
                     if (validationResult is null)
                     {
                         return;
@@ -544,7 +560,9 @@ internal sealed class ProjectLocator(
 
                 var validationResult = skipValidation
                     ? new AppHostValidationResult(IsValid: IsLikelyAppHost(settingsAppHost, handler))
-                    : await handler.ValidateExistingAppHostAsync(settingsAppHost, logger, cancellationToken).ConfigureAwait(false);
+                    : CanUseStaticLaunchValidation(settingsAppHost, handler, deferMsBuildEvaluationUntilBuild)
+                        ? new AppHostValidationResult(IsValid: true)
+                        : await handler.ValidateExistingAppHostAsync(settingsAppHost, logger, cancellationToken).ConfigureAwait(false);
                 if (validationResult is null)
                 {
                     return;
@@ -684,7 +702,11 @@ internal sealed class ProjectLocator(
         }
     }
 
-    private async Task<SettingsAppHostResult> GetValidatedAppHostProjectFileFromSettingsAsync(DirectoryInfo searchDirectory, bool searchParentDirectories, CancellationToken cancellationToken)
+    private async Task<SettingsAppHostResult> GetValidatedAppHostProjectFileFromSettingsAsync(
+        DirectoryInfo searchDirectory,
+        bool searchParentDirectories,
+        bool deferMsBuildEvaluationUntilBuild,
+        CancellationToken cancellationToken)
     {
         // This is reached from UseOrFindAppHostProjectFileAsync. When the configured
         // legacy settings point at a missing file we still want the warning to surface,
@@ -703,7 +725,9 @@ internal sealed class ProjectLocator(
             return default;
         }
 
-        var validationResult = await handler.ValidateExistingAppHostAsync(settingsAppHost, logger, cancellationToken);
+        var validationResult = CanUseStaticLaunchValidation(settingsAppHost, handler, deferMsBuildEvaluationUntilBuild)
+            ? new AppHostValidationResult(IsValid: true)
+            : await handler.ValidateExistingAppHostAsync(settingsAppHost, logger, cancellationToken);
         if (validationResult is null)
         {
             logger.LogWarning("Ignoring AppHost path '{AppHostPath}' from settings because it no longer exists.", settingsAppHost.FullName);
@@ -935,12 +959,33 @@ internal sealed class ProjectLocator(
         return UseOrFindAppHostProjectFileAsync(projectFile, multipleAppHostProjectsFoundBehavior, createSettingsFile, displayProgress: true, cancellationToken);
     }
 
-    public async Task<AppHostProjectSearchResult> UseOrFindAppHostProjectFileAsync(FileInfo? projectFile, MultipleAppHostProjectsFoundBehavior multipleAppHostProjectsFoundBehavior, bool createSettingsFile, bool displayProgress, CancellationToken cancellationToken = default)
+    public Task<AppHostProjectSearchResult> UseOrFindAppHostProjectFileAsync(FileInfo? projectFile, MultipleAppHostProjectsFoundBehavior multipleAppHostProjectsFoundBehavior, bool createSettingsFile, bool displayProgress, CancellationToken cancellationToken = default)
+    {
+        return UseOrFindAppHostProjectFileAsync(projectFile, multipleAppHostProjectsFoundBehavior, createSettingsFile, displayProgress, deferMsBuildEvaluationUntilBuild: false, cancellationToken);
+    }
+
+    public Task<AppHostProjectSearchResult> UseOrFindAppHostProjectFileForLaunchAsync(
+        FileInfo? projectFile,
+        MultipleAppHostProjectsFoundBehavior multipleAppHostProjectsFoundBehavior,
+        bool createSettingsFile,
+        bool deferMsBuildEvaluationUntilBuild,
+        CancellationToken cancellationToken = default)
+    {
+        return UseOrFindAppHostProjectFileAsync(projectFile, multipleAppHostProjectsFoundBehavior, createSettingsFile, displayProgress: true, deferMsBuildEvaluationUntilBuild, cancellationToken);
+    }
+
+    private async Task<AppHostProjectSearchResult> UseOrFindAppHostProjectFileAsync(
+        FileInfo? projectFile,
+        MultipleAppHostProjectsFoundBehavior multipleAppHostProjectsFoundBehavior,
+        bool createSettingsFile,
+        bool displayProgress,
+        bool deferMsBuildEvaluationUntilBuild,
+        CancellationToken cancellationToken)
     {
         AppHostProjectSearchResult result;
         try
         {
-            result = await UseOrFindAppHostProjectFileCoreAsync(projectFile, multipleAppHostProjectsFoundBehavior, createSettingsFile, displayProgress, cancellationToken);
+            result = await UseOrFindAppHostProjectFileCoreAsync(projectFile, multipleAppHostProjectsFoundBehavior, createSettingsFile, displayProgress, deferMsBuildEvaluationUntilBuild, cancellationToken);
         }
         catch (DirectoryNotFoundException ex) when (projectFile is not null && !Path.Exists(projectFile.FullName))
         {
@@ -972,7 +1017,13 @@ internal sealed class ProjectLocator(
         return result;
     }
 
-    private async Task<AppHostProjectSearchResult> UseOrFindAppHostProjectFileCoreAsync(FileInfo? projectFile, MultipleAppHostProjectsFoundBehavior multipleAppHostProjectsFoundBehavior, bool createSettingsFile, bool displayProgress, CancellationToken cancellationToken)
+    private async Task<AppHostProjectSearchResult> UseOrFindAppHostProjectFileCoreAsync(
+        FileInfo? projectFile,
+        MultipleAppHostProjectsFoundBehavior multipleAppHostProjectsFoundBehavior,
+        bool createSettingsFile,
+        bool displayProgress,
+        bool deferMsBuildEvaluationUntilBuild,
+        CancellationToken cancellationToken)
     {
         logger.LogDebug("Finding project file in {CurrentDirectory}", executionContext.WorkingDirectory);
         var explicitSelectionWasPrompted = false;
@@ -997,6 +1048,7 @@ internal sealed class ProjectLocator(
                     candidateWriter: null,
                     onDirectoryEnumerated: null,
                     skipValidation: false,
+                    deferMsBuildEvaluationUntilBuild: deferMsBuildEvaluationUntilBuild,
                     cancellationToken: cancellationToken);
                 // Keep the requested directory as the selection boundary even if additional
                 // explicit-discovery candidate sources are introduced later.
@@ -1103,8 +1155,10 @@ internal sealed class ProjectLocator(
                 {
                     // The handler still may have matched an invalid single file apphost, so validate it before accepting as the selected project file.
                     // Validation can involve MSBuild, so the file may be gone by the time a result is available.
-                    var validationResult = await handler.ValidateExistingAppHostAsync(projectFile, logger, cancellationToken)
-                        ?? throw new ProjectLocatorException(ErrorStrings.ProjectFileDoesntExist, ProjectLocatorFailureReason.ProjectFileDoesntExist);
+                    var validationResult = CanUseStaticLaunchValidation(projectFile, handler, deferMsBuildEvaluationUntilBuild)
+                        ? new AppHostValidationResult(IsValid: true)
+                        : await handler.ValidateExistingAppHostAsync(projectFile, logger, cancellationToken)
+                            ?? throw new ProjectLocatorException(ErrorStrings.ProjectFileDoesntExist, ProjectLocatorFailureReason.ProjectFileDoesntExist);
 
                     if (validationResult.IsValid)
                     {
@@ -1153,7 +1207,7 @@ internal sealed class ProjectLocator(
                     // Propagate displayProgress so callers that opted out of progress UI (e.g. the hidden
                     // `extension get-apphosts` flow) do not start emitting progress on this fallback path.
                     // Recurse into the core method so the public wrapper logs a discovery failure once.
-                    return await UseOrFindAppHostProjectFileCoreAsync(new FileInfo(parentDirectory.FullName), multipleAppHostProjectsFoundBehavior, createSettingsFile, displayProgress, cancellationToken);
+                    return await UseOrFindAppHostProjectFileCoreAsync(new FileInfo(parentDirectory.FullName), multipleAppHostProjectsFoundBehavior, createSettingsFile, displayProgress, deferMsBuildEvaluationUntilBuild, cancellationToken);
                 }
 
                 throw new ProjectLocatorException(ErrorStrings.ProjectFileDoesntExist, isUnsupported
@@ -1162,7 +1216,7 @@ internal sealed class ProjectLocator(
             }
         }
 
-        var settingsResult = await GetValidatedAppHostProjectFileFromSettingsAsync(executionContext.WorkingDirectory, searchParentDirectories: true, cancellationToken);
+        var settingsResult = await GetValidatedAppHostProjectFileFromSettingsAsync(executionContext.WorkingDirectory, searchParentDirectories: true, deferMsBuildEvaluationUntilBuild, cancellationToken);
         var settingsAppHost = settingsResult.AppHost;
 
         if (settingsAppHost is not null && multipleAppHostProjectsFoundBehavior is not MultipleAppHostProjectsFoundBehavior.None)
@@ -1191,6 +1245,7 @@ internal sealed class ProjectLocator(
             candidateWriter: null,
             onDirectoryEnumerated: null,
             skipValidation: false,
+            deferMsBuildEvaluationUntilBuild: deferMsBuildEvaluationUntilBuild,
             cancellationToken: cancellationToken);
 
         logger.LogDebug("Found {ProjectFileCount} project files.", results.BuildableAppHost.Count);

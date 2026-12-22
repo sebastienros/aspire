@@ -13,17 +13,25 @@ namespace Aspire.Cli.Projects;
 internal interface IAppHostInfoResolver
 {
     Task<AppHostProjectInfo> GetAppHostInfoAsync(FileInfo projectFile, CancellationToken cancellationToken);
+
+    Task<AppHostProjectInfo?> TryGetCachedAppHostInfoAsync(FileInfo projectFile, CancellationToken cancellationToken);
+
+    Task SeedFromBuildOutputAsync(FileInfo projectFile, JsonElement inspectionRoot, CancellationToken cancellationToken);
 }
 
 internal sealed partial class AppHostInfoResolver(IDotNetCliRunner runner, IAppHostInfoDiskCache diskCache) : IAppHostInfoResolver
 {
-    private readonly ConcurrentDictionary<(string Path, DateTime LastWriteUtc), Task<AppHostProjectInfo>> _cache = new();
+    internal static string[] InspectionItems { get; } = ["PackageReference", "AspireProjectOrPackageReference", "PackageVersion"];
+    internal static string[] InspectionProperties { get; } = ["IsAspireHost", "AspireHostingSDKVersion", "AspireUseCliBundle", "UserSecretsId", "RunCommand", "TargetPath", "RunWorkingDirectory", "RunArguments", "TargetFramework", "TargetFrameworks"];
+    internal static string[] InspectionTargets { get; } = ["ComputeRunArguments"];
+
+    private readonly record struct CacheKey(string Path, DateTime LastWriteUtc, bool HasProjectAssets, DateTime ProjectAssetsLastWriteUtc);
+
+    private readonly ConcurrentDictionary<CacheKey, Task<AppHostProjectInfo>> _cache = new();
 
     public async Task<AppHostProjectInfo> GetAppHostInfoAsync(FileInfo projectFile, CancellationToken cancellationToken)
     {
-        // Refresh so FileInfo reflects the on-disk mtime even when callers pass a long-lived instance.
-        projectFile.Refresh();
-        var key = (projectFile.FullName, projectFile.LastWriteTimeUtc);
+        var key = CreateInMemoryKey(projectFile);
         var task = GetOrAddSharedFetch(key, projectFile);
 
         try
@@ -52,7 +60,67 @@ internal sealed partial class AppHostInfoResolver(IDotNetCliRunner runner, IAppH
         }
     }
 
-    private Task<AppHostProjectInfo> GetOrAddSharedFetch((string Path, DateTime LastWriteUtc) key, FileInfo projectFile)
+    public async Task<AppHostProjectInfo?> TryGetCachedAppHostInfoAsync(FileInfo projectFile, CancellationToken cancellationToken)
+    {
+        var key = CreateInMemoryKey(projectFile);
+        if (_cache.TryGetValue(key, out var existingTask) && existingTask.IsCompletedSuccessfully)
+        {
+            var cached = await existingTask.ConfigureAwait(false);
+            if (cached.ExitCode == 0)
+            {
+                return cached;
+            }
+        }
+
+        var diskEntry = await diskCache.TryGetAsync(projectFile, cancellationToken).ConfigureAwait(false);
+        if (diskEntry is null)
+        {
+            return null;
+        }
+
+        var info = FromCacheEntry(diskEntry);
+        _cache.TryAdd(key, Task.FromResult(info));
+
+        return info;
+    }
+
+    public async Task SeedFromBuildOutputAsync(FileInfo projectFile, JsonElement inspectionRoot, CancellationToken cancellationToken)
+    {
+        var msbuildOutput = JsonSerializer.Deserialize(
+            inspectionRoot,
+            JsonSourceGenerationContext.Default.AppHostProjectInspectionOutput);
+        var info = ParseAppHostInfo(msbuildOutput, exitCode: 0);
+
+        var key = CreateInMemoryKey(projectFile);
+        _cache[key] = Task.FromResult(info);
+
+        var expectedCacheKey = diskCache.GetCacheKey(projectFile);
+        await diskCache.SetAsync(projectFile, expectedCacheKey, ToCacheEntry(info), cancellationToken).ConfigureAwait(false);
+    }
+
+    private static CacheKey CreateInMemoryKey(FileInfo projectFile)
+    {
+        // Refresh so FileInfo reflects the on-disk mtime even when callers pass a long-lived instance.
+        // Include obj/project.assets.json state because package-provided properties such as
+        // AspireUseCliBundle are only imported once NuGet restore has generated project.assets.json;
+        // an unrestored pre-build evaluation must not be reused after `dotnet build` restores packages.
+        projectFile.Refresh();
+        var hasAssets = false;
+        var assetsLastWriteUtc = DateTime.MinValue;
+        if (projectFile.Directory is { } directory)
+        {
+            var assetsFile = new FileInfo(Path.Combine(directory.FullName, "obj", "project.assets.json"));
+            if (assetsFile.Exists)
+            {
+                hasAssets = true;
+                assetsLastWriteUtc = assetsFile.LastWriteTimeUtc;
+            }
+        }
+
+        return new CacheKey(projectFile.FullName, projectFile.LastWriteTimeUtc, hasAssets, assetsLastWriteUtc);
+    }
+
+    private Task<AppHostProjectInfo> GetOrAddSharedFetch(CacheKey key, FileInfo projectFile)
     {
         while (true)
         {
@@ -73,7 +141,7 @@ internal sealed partial class AppHostInfoResolver(IDotNetCliRunner runner, IAppH
         }
     }
 
-    private async Task CompleteSharedFetchAsync((string Path, DateTime LastWriteUtc) key, FileInfo projectFile, TaskCompletionSource<AppHostProjectInfo> completion)
+    private async Task CompleteSharedFetchAsync(CacheKey key, FileInfo projectFile, TaskCompletionSource<AppHostProjectInfo> completion)
     {
         try
         {
@@ -99,18 +167,7 @@ internal sealed partial class AppHostInfoResolver(IDotNetCliRunner runner, IAppH
         var diskEntry = await diskCache.TryGetAsync(projectFile, cancellationToken).ConfigureAwait(false);
         if (diskEntry is not null)
         {
-            return new AppHostProjectInfo(
-                ExitCode: diskEntry.ExitCode,
-                IsAspireHost: diskEntry.IsAspireHost,
-                AspireHostingVersion: diskEntry.AspireHostingVersion,
-                IsUsingCliBundle: diskEntry.IsUsingCliBundle,
-                UserSecretsId: diskEntry.UserSecretsId,
-                RunCommand: diskEntry.RunCommand,
-                TargetPath: diskEntry.TargetPath,
-                RunWorkingDirectory: diskEntry.RunWorkingDirectory,
-                RunArguments: diskEntry.RunArguments,
-                TargetFramework: diskEntry.TargetFramework,
-                TargetFrameworks: diskEntry.TargetFrameworks);
+            return FromCacheEntry(diskEntry);
         }
 
         // Capture the input fingerprint before evaluating MSBuild. If any tracked input changes
@@ -137,9 +194,9 @@ internal sealed partial class AppHostInfoResolver(IDotNetCliRunner runner, IAppH
         // https://github.com/dotnet/sdk/blob/main/src/Tasks/Microsoft.NET.Build.Tasks/targets/Microsoft.NET.Sdk.targets
         var evaluation = await runner.GetProjectItemsAndPropertiesAsync(
             projectFile,
-            items: ["PackageReference", "AspireProjectOrPackageReference", "PackageVersion"],
-            properties: ["IsAspireHost", "AspireHostingSDKVersion", "AspireUseCliBundle", "UserSecretsId", "RunCommand", "TargetPath", "RunWorkingDirectory", "RunArguments", "TargetFramework", "TargetFrameworks"],
-            targets: ["ComputeRunArguments"],
+            items: InspectionItems,
+            properties: InspectionProperties,
+            targets: InspectionTargets,
             new DotNetCliOptions(),
             cancellationToken).ConfigureAwait(false);
         var (exitCode, jsonDocument) = evaluation;
@@ -171,7 +228,27 @@ internal sealed partial class AppHostInfoResolver(IDotNetCliRunner runner, IAppH
         // Persist successful evaluations so the next CLI process can short-circuit MSBuild
         // entirely when the inputs are unchanged. Failures inside the cache write are
         // swallowed; cache misses never break a run.
-        await diskCache.SetAsync(projectFile, expectedCacheKey, new AppHostInfoCacheEntry
+        await diskCache.SetAsync(projectFile, expectedCacheKey, ToCacheEntry(info), cancellationToken).ConfigureAwait(false);
+
+        return info;
+    }
+
+    private static AppHostProjectInfo FromCacheEntry(AppHostInfoCacheEntry diskEntry) =>
+        new(
+            ExitCode: diskEntry.ExitCode,
+            IsAspireHost: diskEntry.IsAspireHost,
+            AspireHostingVersion: diskEntry.AspireHostingVersion,
+            IsUsingCliBundle: diskEntry.IsUsingCliBundle,
+            UserSecretsId: diskEntry.UserSecretsId,
+            RunCommand: diskEntry.RunCommand,
+            TargetPath: diskEntry.TargetPath,
+            RunWorkingDirectory: diskEntry.RunWorkingDirectory,
+            RunArguments: diskEntry.RunArguments,
+            TargetFramework: diskEntry.TargetFramework,
+            TargetFrameworks: diskEntry.TargetFrameworks);
+
+    private static AppHostInfoCacheEntry ToCacheEntry(AppHostProjectInfo info) =>
+        new()
         {
             ExitCode = info.ExitCode,
             IsAspireHost = info.IsAspireHost,
@@ -184,10 +261,7 @@ internal sealed partial class AppHostInfoResolver(IDotNetCliRunner runner, IAppH
             RunArguments = info.RunArguments,
             TargetFramework = info.TargetFramework,
             TargetFrameworks = info.TargetFrameworks,
-        }, cancellationToken).ConfigureAwait(false);
-
-        return info;
-    }
+        };
 
     private static string? GetEvaluationDiagnostic(string standardError)
     {

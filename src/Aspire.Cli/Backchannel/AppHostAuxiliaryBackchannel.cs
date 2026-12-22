@@ -213,7 +213,8 @@ internal sealed class AppHostAuxiliaryBackchannel : IAppHostAuxiliaryBackchannel
         {
             ActivityTracingStrategy = new ActivityTracingStrategy()
         };
-        Task? pendingHandshakeRpcTask = null;
+        Task? pendingAppHostInfoTask = null;
+        Task? pendingCapabilitiesTask = null;
 
         try
         {
@@ -224,19 +225,28 @@ internal sealed class AppHostAuxiliaryBackchannel : IAppHostAuxiliaryBackchannel
             using var handshakeCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             handshakeCancellation.CancelAfter(handshakeTimeout);
 
-            // Fetch all connection info
+            // JsonRpc multiplexes concurrent requests over the same socket, so fetch AppHost identity
+            // and capabilities in parallel to save an extra round-trip during startup.
             var appHostInfoTask = rpc.InvokeWithProfilingAsync<AppHostInformation?>(
                 profilingTelemetry,
                 "auxiliary",
                 "GetAppHostInformationAsync",
                 [],
                 handshakeCancellation.Token);
-            pendingHandshakeRpcTask = appHostInfoTask;
-            var appHostInfo = await appHostInfoTask.WaitAsync(handshakeCancellation.Token).ConfigureAwait(false);
+            pendingAppHostInfoTask = appHostInfoTask;
 
             var capabilitiesTask = FetchCapabilitiesAsync(rpc, logger, profilingTelemetry, handshakeCancellation.Token);
-            pendingHandshakeRpcTask = capabilitiesTask;
-            var capabilities = await capabilitiesTask.WaitAsync(handshakeCancellation.Token).ConfigureAwait(false);
+            pendingCapabilitiesTask = capabilitiesTask;
+
+            var appHostInfo = await appHostInfoTask.WaitAsync(handshakeCancellation.Token).ConfigureAwait(false);
+            var (capabilities, capabilitiesFailure) = await capabilitiesTask.WaitAsync(handshakeCancellation.Token).ConfigureAwait(false);
+            if (capabilitiesFailure is not null)
+            {
+                // Defer warning logging until GetAppHostInformationAsync succeeds so a broken or closed
+                // socket fails through the primary handshake path without marking an automatic CLI log
+                // file as having warnings when AuxiliaryBackchannelMonitor suppresses repeat reports.
+                logger.LogWarning(capabilitiesFailure, "Failed to fetch capabilities from AppHost");
+            }
 
             var capabilitiesSet = capabilities?.ToImmutableHashSet() ?? ImmutableHashSet.Create(AuxiliaryBackchannelCapabilities.V1);
 
@@ -247,11 +257,16 @@ internal sealed class AppHostAuxiliaryBackchannel : IAppHostAuxiliaryBackchannel
             // JsonRpc owns the message handler, stream, and socket, so failed initialization must release
             // that chain before propagating.
             rpc.Dispose();
-            if (pendingHandshakeRpcTask is not null)
+            if (pendingAppHostInfoTask is not null)
             {
                 // WaitAsync can abandon the invocation when the local deadline wins. JsonRpc disposal
                 // completes it independently, so observe any later fault without extending cleanup.
-                ObserveFaults(pendingHandshakeRpcTask);
+                ObserveFaults(pendingAppHostInfoTask);
+            }
+
+            if (pendingCapabilitiesTask is not null)
+            {
+                ObserveFaults(pendingCapabilitiesTask);
             }
 
             throw;
@@ -274,8 +289,8 @@ internal sealed class AppHostAuxiliaryBackchannel : IAppHostAuxiliaryBackchannel
     /// <param name="logger">Optional logger.</param>
     /// <param name="profilingTelemetry">Optional profiling service.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>The capabilities array, or null if not supported.</returns>
-    private static async Task<string[]?> FetchCapabilitiesAsync(JsonRpc rpc, ILogger logger, ProfilingTelemetry? profilingTelemetry, CancellationToken cancellationToken)
+    /// <returns>The capabilities array (or null if not supported) and any unexpected exception to log once identity succeeds.</returns>
+    private static async Task<(string[]? Capabilities, Exception? Failure)> FetchCapabilitiesAsync(JsonRpc rpc, ILogger logger, ProfilingTelemetry? profilingTelemetry, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(logger);
 
@@ -289,7 +304,7 @@ internal sealed class AppHostAuxiliaryBackchannel : IAppHostAuxiliaryBackchannel
                 cancellationToken).ConfigureAwait(false);
             var capabilities = response?.Capabilities;
             logger.LogDebug("AppHost capabilities: {Capabilities}", capabilities is not null ? string.Join(", ", capabilities) : "null");
-            return capabilities;
+            return (capabilities, null);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -299,13 +314,11 @@ internal sealed class AppHostAuxiliaryBackchannel : IAppHostAuxiliaryBackchannel
         {
             // Older AppHost without GetCapabilitiesAsync - assume v1 only
             logger.LogDebug("AppHost does not support GetCapabilitiesAsync, assuming v1 only");
-            return null;
+            return (null, null);
         }
         catch (Exception ex)
         {
-            // Log any other exception
-            logger.LogWarning(ex, "Failed to fetch capabilities from AppHost");
-            return null;
+            return (null, ex);
         }
     }
 

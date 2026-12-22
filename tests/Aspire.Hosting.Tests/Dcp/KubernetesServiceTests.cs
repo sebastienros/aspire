@@ -2343,6 +2343,157 @@ public class KubernetesServiceTests(DcpApiServerCertificateFixture certificateFi
         Assert.Empty(result);
     }
 
+    [Fact]
+    public void TryBuildConfigFromSimpleDcpKubeconfig_ParsesPemCaAndQuotedScalars()
+    {
+        var pem = certificateFixture.Certificate.ExportCertificatePem();
+        var caBase64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(pem));
+        var yaml = $$"""
+            apiVersion: v1
+            clusters:
+            - cluster:
+                certificate-authority-data: "{{caBase64}}"
+                server: "https://127.0.0.1:54321"
+              name: dcp
+            contexts:
+            - context:
+                cluster: 'dcp'
+                namespace: default
+                user: dcp
+              name: dcp
+            current-context: dcp
+            kind: Config
+            users:
+            - name: dcp
+              user:
+                token: "dcp-token-123"
+            """;
+
+        var parsed = KubernetesService.TryBuildConfigFromSimpleDcpKubeconfig(yaml, out var config);
+
+        Assert.True(parsed);
+        Assert.NotNull(config);
+        Assert.Equal("https://127.0.0.1:54321", config.Host);
+        Assert.Equal("default", config.Namespace);
+        Assert.Equal("dcp-token-123", config.AccessToken);
+        Assert.False(config.SkipTlsVerify);
+        Assert.NotNull(config.SslCaCerts);
+        var cert = Assert.Single(config.SslCaCerts);
+        Assert.Equal(certificateFixture.Certificate.Thumbprint, cert.Thumbprint);
+    }
+
+    [Fact]
+    public void TryBuildConfigFromSimpleDcpKubeconfig_ParsesInsecureSkipTlsVerify()
+    {
+        const string yaml = """
+            apiVersion: v1
+            kind: Config
+            clusters:
+            - name: dcp
+              cluster:
+                server: https://127.0.0.1:51234
+                insecure-skip-tls-verify: true
+            contexts:
+            - name: dcp
+              context:
+                cluster: dcp
+                user: dcp
+            current-context: dcp
+            users:
+            - name: dcp
+              user:
+                token: dcp-test-token
+            """;
+
+        var parsed = KubernetesService.TryBuildConfigFromSimpleDcpKubeconfig(yaml, out var config);
+
+        Assert.True(parsed);
+        Assert.NotNull(config);
+        Assert.Equal("https://127.0.0.1:51234", config.Host);
+        Assert.True(config.SkipTlsVerify);
+        Assert.Null(config.SslCaCerts);
+        Assert.Equal("dcp-test-token", config.AccessToken);
+    }
+
+    [Theory]
+    [InlineData("""
+        apiVersion: v1
+        kind: Config
+        clusters:
+        - name: dcp
+          cluster:
+            server: "https://127.0.0.1:
+        """)]
+    [InlineData("""
+        apiVersion: v1
+        kind: Config
+        clusters:
+        - name: dcp-1
+          cluster:
+            server: https://127.0.0.1:5001
+            insecure-skip-tls-verify: true
+        - name: dcp-2
+          cluster:
+            server: https://127.0.0.1:5002
+            insecure-skip-tls-verify: true
+        contexts:
+        - name: dcp
+          context:
+            cluster: dcp-1
+            user: dcp
+        current-context: dcp
+        users:
+        - name: dcp
+          user:
+            token: dcp-test-token
+        """)]
+    [InlineData("""
+        apiVersion: v1
+        kind: Config
+        clusters:
+        - name: dcp
+          cluster:
+            server: https://127.0.0.1:5001
+            insecure-skip-tls-verify: true
+        contexts:
+        - name: dcp
+          context:
+            cluster: dcp
+            user: dcp
+        current-context: dcp
+        users:
+        - name: dcp
+          user:
+            token: "escaped\ntoken"
+        """)]
+    [InlineData("""
+        apiVersion: v1
+        kind: Config
+        clusters:
+        - name: dcp
+          cluster:
+            server: https://127.0.0.1:5001
+            insecure-skip-tls-verify: true
+        contexts:
+        - name: dcp
+          context:
+            cluster: dcp
+            user: dcp
+        current-context: dcp
+        users:
+        - name: dcp
+          user:
+            client-certificate-data: dGVzdA==
+            token: dcp-test-token
+        """)]
+    public void TryBuildConfigFromSimpleDcpKubeconfig_ReturnsFalseForNonSimpleOrPartialYaml(string yaml)
+    {
+        var parsed = KubernetesService.TryBuildConfigFromSimpleDcpKubeconfig(yaml, out var config);
+
+        Assert.False(parsed);
+        Assert.Null(config);
+    }
+
     private static (KubernetesService Service, string KubeconfigPath, IDisposable FileSystem) CreateService(
         TimeSpan? kubernetesApiTimeout = null,
         TimeSpan? kubernetesInitializationAdditionalTimeout = null,

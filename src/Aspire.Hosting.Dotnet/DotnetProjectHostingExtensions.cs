@@ -585,11 +585,15 @@ public static class DotnetProjectHostingExtensions
                         "A coordinated .NET project build must have a build coordinator.");
                     // Persistent explicit-start resources create their DCP object before BeforeResourceStarted is raised.
                     // Keep the run-property query behind the build barrier even on that eager configuration path.
-                    var runProperties = await ResolveRunPropertiesAfterBuildAsync(
-                        coordinator,
+                    // When the coordinated build already captured ComputeRunArguments in-process, reuse those
+                    // normalized run properties directly instead of spawning another `dotnet msbuild` process.
+                    var runProperties = await coordinator.WaitForBuildAndTryGetCapturedRunPropertiesAsync(
                         resource.Resource,
+                        metadata.ProjectPath,
+                        allowCapturedProperties: projectMetadata.UsesDefaultRunPropertiesResolver,
                         ctx.ExecutionContext.Services,
-                        cancellationToken => projectMetadata.RunPropertiesResolver(
+                        ctx.CancellationToken).ConfigureAwait(false)
+                        ?? await projectMetadata.RunPropertiesResolver(
                             metadata.ProjectPath,
                             projectMetadata.BuildConfiguration,
                             projectMetadata.BuildEnvironment,
@@ -597,8 +601,7 @@ public static class DotnetProjectHostingExtensions
                             buildWorkingDirectory,
                             ctx.ExecutionContext.Services.GetRequiredService<IFileSystemService>().TempDirectory,
                             ctx.Logger,
-                            cancellationToken),
-                        ctx.CancellationToken).ConfigureAwait(false);
+                            ctx.CancellationToken).ConfigureAwait(false);
                     projectMetadata.SetBuildTarget(runProperties.TargetPath, runProperties.UseAppHost);
                     var executableAnnotation = ctx.Resource.Annotations.OfType<ExecutableAnnotation>().Last();
                     executableAnnotation.Command = runProperties.Command;

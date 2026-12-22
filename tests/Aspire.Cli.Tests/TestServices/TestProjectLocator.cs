@@ -113,6 +113,14 @@ internal sealed class TestProjectLocator : IProjectLocator
         return new AppHostProjectSearchResult(appHostFile, [appHostFile]);
     }
 
+    public Task<AppHostProjectSearchResult> UseOrFindAppHostProjectFileForLaunchAsync(
+        FileInfo? projectFile,
+        MultipleAppHostProjectsFoundBehavior multipleAppHostProjectsFoundBehavior,
+        bool createSettingsFile,
+        bool deferMsBuildEvaluationUntilBuild,
+        CancellationToken cancellationToken = default)
+        => UseOrFindAppHostProjectFileAsync(projectFile, multipleAppHostProjectsFoundBehavior, createSettingsFile, cancellationToken);
+
     public async Task<FileInfo?> GetAppHostFromSettingsAsync(CancellationToken cancellationToken = default)
     {
         if (GetAppHostFromSettingsAsyncCallback != null)

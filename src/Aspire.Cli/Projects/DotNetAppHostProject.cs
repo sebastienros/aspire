@@ -1428,6 +1428,231 @@ internal sealed partial class DotNetAppHostProject : IAppHostProject
         element.Attribute("Condition") is not null
         || element.Name.LocalName.Equals("Choose", StringComparison.Ordinal);
 
+    /// <summary>
+    /// Determines whether <paramref name="projectFile"/> statically and unconditionally declares an Aspire AppHost
+    /// (via <c>Aspire.AppHost.Sdk</c>, <c>Aspire.Hosting.AppHost</c>, or <c>&lt;IsAspireHost&gt;true&lt;/IsAspireHost&gt;</c>)
+    /// with no conflicting <c>IsAspireHost</c> overrides or unresolvable custom imports, allowing launch discovery
+    /// to defer MSBuild evaluation until the actual <c>dotnet build</c> step.
+    /// </summary>
+    internal static bool HasUnambiguousStaticAppHostDeclaration(FileInfo projectFile)
+    {
+        if (!TryCollectStaticInspectionRoots(projectFile, out _, out var allRoots))
+        {
+            return false;
+        }
+
+        var hasUnconditionalMarker = false;
+        foreach (var root in allRoots)
+        {
+            // Any <IsAspireHost> declaration whose literal value is not "true" (including conditional overrides
+            // or MSBuild property expressions) requires full MSBuild evaluation to determine the final value.
+            var hasNonTrueIsAspireHost = root.Descendants()
+                .Where(e => e.Name.LocalName.Equals(IsAspireHostProperty, StringComparison.OrdinalIgnoreCase))
+                .Any(e => !string.Equals(e.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase));
+            if (hasNonTrueIsAspireHost)
+            {
+                return false;
+            }
+
+            if (!hasUnconditionalMarker && ContainsUnconditionalAppHostMarker(root))
+            {
+                hasUnconditionalMarker = true;
+            }
+        }
+
+        return hasUnconditionalMarker;
+    }
+
+    /// <summary>
+    /// Determines whether <paramref name="projectFile"/> is a single-targeted SDK project whose AppHost metadata
+    /// can be safely captured during <c>dotnet build</c> via <c>-t:Build;ComputeRunArguments -getResultOutputFile:...</c>.
+    /// Multi-targeted projects (<c>&lt;TargetFrameworks&gt;</c>) do not define <c>ComputeRunArguments</c> on their
+    /// outer dispatching build (<c>MSB4057</c>), so they fall back to standard post-build evaluation.
+    /// </summary>
+    internal static bool CanCaptureAppHostInfoDuringBuild(FileInfo projectFile)
+    {
+        if (!TryCollectStaticInspectionRoots(projectFile, out _, out var allRoots))
+        {
+            return false;
+        }
+
+        var hasUnconditionalSingleTargetFramework = false;
+        foreach (var root in allRoots)
+        {
+            var hasPluralTargetFrameworks = root.Descendants()
+                .Where(e => e.Name.LocalName.Equals("TargetFrameworks", StringComparison.OrdinalIgnoreCase))
+                .Any(e => !string.IsNullOrWhiteSpace(e.Value));
+            if (hasPluralTargetFrameworks)
+            {
+                return false;
+            }
+
+            if (!hasUnconditionalSingleTargetFramework)
+            {
+                hasUnconditionalSingleTargetFramework = root.Descendants()
+                    .Any(e => e.Name.LocalName.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase)
+                        && !e.AncestorsAndSelf().Any(IsConditionalElement)
+                        && !string.IsNullOrWhiteSpace(e.Value));
+            }
+        }
+
+        return hasUnconditionalSingleTargetFramework;
+    }
+
+    /// <summary>
+    /// Resolves <c>UserSecretsId</c> from the AppHost info cache or static project XML without spawning MSBuild.
+    /// Returns <c>(false, null)</c> when custom imports, conditions, or MSBuild expressions require full evaluation.
+    /// </summary>
+    internal async Task<(bool Resolved, string? UserSecretsId)> TryResolveUserSecretsIdWithoutMsBuildAsync(
+        FileInfo projectFile,
+        CancellationToken cancellationToken)
+    {
+        var cached = await _appHostInfoResolver.TryGetCachedAppHostInfoAsync(projectFile, cancellationToken).ConfigureAwait(false);
+        if (cached is not null)
+        {
+            return (true, cached.UserSecretsId);
+        }
+
+        if (!TryCollectStaticInspectionRoots(projectFile, out var projectRoot, out var allRoots))
+        {
+            return (false, null);
+        }
+
+        // If any imported Directory.Build.* or static import defines <UserSecretsId>, let MSBuild resolve precedence.
+        for (var i = 1; i < allRoots.Count; i++)
+        {
+            if (allRoots[i].Descendants().Any(e => e.Name.LocalName.Equals("UserSecretsId", StringComparison.OrdinalIgnoreCase)))
+            {
+                return (false, null);
+            }
+        }
+
+        var userSecretsElements = projectRoot.Descendants()
+            .Where(e => e.Name.LocalName.Equals("UserSecretsId", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (userSecretsElements.Count == 0)
+        {
+            return (true, null);
+        }
+
+        if (userSecretsElements.Count == 1)
+        {
+            var element = userSecretsElements[0];
+            if (!element.AncestorsAndSelf().Any(IsConditionalElement))
+            {
+                var trimmed = element.Value.Trim();
+                if (!trimmed.Contains('$') && !trimmed.Contains('@'))
+                {
+                    return (true, trimmed.Length == 0 ? null : trimmed);
+                }
+            }
+        }
+
+        return (false, null);
+    }
+
+    private static bool TryCollectStaticInspectionRoots(FileInfo projectFile, out XElement projectRoot, out List<XElement> allRoots)
+    {
+        projectRoot = null!;
+        allRoots = [];
+
+        if (!IsProjectFile(projectFile)
+            || !TryLoadProjectRoot(projectFile.FullName, out var loadedProjectRoot)
+            || loadedProjectRoot is null
+            || !loadedProjectRoot.Name.LocalName.Equals("Project", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // CollectImportDependencies intentionally ignores static <Import Project="..."> elements inside the
+        // .csproj itself. Bail out when any non-SDK import is present in the project file so untracked
+        // imported .props/.targets cannot hide <IsAspireHost>, <TargetFrameworks>, or <UserSecretsId>.
+        var hasDirectStaticImport = loadedProjectRoot.Descendants()
+            .Any(e => e.Name.LocalName.Equals("Import", StringComparison.Ordinal)
+                && e.Attribute("Project") is not null
+                && e.Attribute("Sdk") is null);
+        if (hasDirectStaticImport)
+        {
+            return false;
+        }
+
+        var importDependencies = CollectImportDependencies(projectFile);
+        if (importDependencies.HasUnfingerprintableImport || importDependencies.AncestorSearchFileNames.Count > 0)
+        {
+            return false;
+        }
+
+        var roots = new List<XElement> { loadedProjectRoot };
+        var visitedPaths = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+        {
+            Path.GetFullPath(projectFile.FullName)
+        };
+
+        for (var current = projectFile.Directory; current is not null; current = current.Parent)
+        {
+            foreach (var conventionalName in (ReadOnlySpan<string>)[DirectoryBuildPropsName, DirectoryBuildTargetsName])
+            {
+                var candidatePath = Path.GetFullPath(Path.Combine(current.FullName, conventionalName));
+                if (!File.Exists(candidatePath) || !visitedPaths.Add(candidatePath))
+                {
+                    continue;
+                }
+
+                if (!TryLoadProjectRoot(candidatePath, out var importedRoot) || importedRoot is null)
+                {
+                    return false;
+                }
+
+                roots.Add(importedRoot);
+            }
+        }
+
+        foreach (var exactPath in importDependencies.ExactFilePaths)
+        {
+            var fullPath = Path.GetFullPath(exactPath);
+            if (!File.Exists(fullPath) || !visitedPaths.Add(fullPath))
+            {
+                continue;
+            }
+
+            if (!TryLoadProjectRoot(fullPath, out var exactRoot) || exactRoot is null)
+            {
+                return false;
+            }
+
+            roots.Add(exactRoot);
+        }
+
+        projectRoot = loadedProjectRoot;
+        allRoots = roots;
+
+        return true;
+    }
+
+    private static bool ContainsUnconditionalAppHostMarker(XElement root)
+    {
+        if (!root.Name.LocalName.Equals("Project", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (root.Attribute("Sdk")?.Value is { } sdkAttribute && ContainsAspireAppHostSdk(sdkAttribute))
+        {
+            return true;
+        }
+
+        return root.Descendants().Any(e =>
+            !e.AncestorsAndSelf().Any(IsConditionalElement)
+            && ((e.Name.LocalName.Equals("Sdk", StringComparison.Ordinal)
+                    && string.Equals(e.Attribute("Name")?.Value, AspireAppHostSdkName, StringComparison.OrdinalIgnoreCase))
+                || (e.Name.LocalName.Equals("Import", StringComparison.Ordinal)
+                    && string.Equals(e.Attribute("Sdk")?.Value, AspireAppHostSdkName, StringComparison.OrdinalIgnoreCase))
+                || (e.Name.LocalName.Equals("PackageReference", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(e.Attribute("Include")?.Value, "Aspire.Hosting.AppHost", StringComparison.OrdinalIgnoreCase))
+                || (e.Name.LocalName.Equals(IsAspireHostProperty, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(e.Value.Trim(), "true", StringComparison.OrdinalIgnoreCase))));
+    }
+
     private static bool IsAspire012SuppressionProperty(string name, string value)
     {
         if (name.Equals("SuppressAspireAppHostSdkObsoleteWarning", StringComparison.OrdinalIgnoreCase))
@@ -1550,23 +1775,7 @@ internal sealed partial class DotNetAppHostProject : IAppHostProject
         var isSingleFileAppHost = !IsProjectFile(effectiveAppHostFile);
 
         var env = new Dictionary<string, string>(context.EnvironmentVariables);
-
-        // Handle isolated mode - randomize ports and isolate user secrets
         string? isolatedUserSecretsId = null;
-        if (context.Isolated)
-        {
-            using var isolatedModeActivity = _profilingTelemetry.StartAppHostConfigureIsolatedMode();
-            try
-            {
-                isolatedUserSecretsId = await ConfigureIsolatedModeAsync(effectiveAppHostFile, env, cancellationToken);
-                _logger.LogInformation("Aspire run isolated. Isolated UserSecretsId: {IsolatedUserSecretsId}", isolatedUserSecretsId);
-            }
-            catch (Exception ex)
-            {
-                isolatedModeActivity.SetError(ex.Message);
-                throw;
-            }
-        }
 
         // Enable debug logging in the app host so that debug-level output is
         // captured in the CLI log file for diagnostics. Defaults to Debug but
@@ -1579,7 +1788,27 @@ internal sealed partial class DotNetAppHostProject : IAppHostProject
             env[KnownConfigNames.WaitForDebugger] = "true";
         }
 
-        await EnsureDevCertificatesTrustedAsync(context, env, cancellationToken);
+        // Detached runs (`aspire start`) execute non-interactively, so the `dotnet dev-certs https` check can
+        // overlap `dotnet build` instead of sitting on the cold critical path. Foreground runs keep sequential
+        // execution so interactive certificate trust prompts never collide with build status spinners.
+        var runCertCheckConcurrently = string.Equals(
+            _environment.GetEnvironmentVariable(KnownConfigNames.CliRunDetached),
+            "true",
+            StringComparison.OrdinalIgnoreCase);
+
+        using var certCheckCts = runCertCheckConcurrently
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        Task<EnsureCertificatesTrustedResult>? certCheckTask = null;
+        if (runCertCheckConcurrently)
+        {
+            var certToken = certCheckCts!.Token;
+            certCheckTask = Task.Run(() => EnsureDevCertificatesTrustedCoreAsync(certToken), CancellationToken.None);
+        }
+        else
+        {
+            await EnsureDevCertificatesTrustedAsync(context, env, cancellationToken);
+        }
 
         var cliBundleLease = await AcquireCliBundleLayoutAsync(cancellationToken);
         using var cliBundleLeaseScope = cliBundleLease;
@@ -1601,7 +1830,34 @@ internal sealed partial class DotNetAppHostProject : IAppHostProject
             cancellationToken);
         if (preparationExitCode is { } exitCode)
         {
+            if (certCheckTask is not null)
+            {
+                certCheckCts!.Cancel();
+                _ = certCheckTask.ContinueWith(
+                    static t => _ = t.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted,
+                    TaskScheduler.Default);
+            }
+
             return exitCode;
+        }
+
+        if (certCheckTask is not null)
+        {
+            try
+            {
+                var certResult = await certCheckTask;
+                foreach (var kvp in certResult.EnvironmentVariables)
+                {
+                    env[kvp.Key] = kvp.Value;
+                }
+            }
+            catch
+            {
+                context.BuildCompletionSource?.TrySetResult(false);
+                throw;
+            }
         }
 
         // Two separate bundle interactions:
@@ -1617,78 +1873,109 @@ internal sealed partial class DotNetAppHostProject : IAppHostProject
         var injectDcpAndDashboard = appHostInfo.IsUsingCliBundle;
         ConfigureCliBundleEnvironment(env, cliBundleLease, injectDcpAndDashboard, appHostInfo.AspireHostingVersion);
 
-        // RunCommand may display captured AppHost output as soon as BuildCompletionSource is signaled.
-        // Store the collector first so failures that occur immediately after preparation are not lost
-        // to a race between the AppHost process and RunCommand's UX path.
-        var runOutputCollector = new OutputCollector(_fileLoggerProvider, CliLogFormat.Categories.AppHost);
-        context.OutputCollector = runOutputCollector;
-
-        void SignalBuildCompletion()
+        // Reconcile ASPIRE_USER_SECRETS_ID with MSBuild's authoritative UserSecretsId when MSBuild
+        // evaluated one (for example via imported build props/packages that static XML pre-check skipped).
+        if (!isSingleFileAppHost
+            && appHostInfo.ExitCode == 0
+            && !string.IsNullOrWhiteSpace(appHostInfo.UserSecretsId)
+            && context.EnvironmentVariables.ContainsKey(KnownConfigNames.AspireUserSecretsId))
         {
-            context.BuildCompletionSource?.TrySetResult(true);
-            activity.AddAppHostBuildReadyEvent();
+            env[KnownConfigNames.AspireUserSecretsId] = Secrets.AspireSecretsStoreResolver.ResolveAppHostId(
+                _executionContext.HomeDirectory,
+                effectiveAppHostFile,
+                appHostInfo.UserSecretsId);
         }
-
-        if (!deferBuildCompletion)
-        {
-            SignalBuildCompletion();
-        }
-
-        var runOptions = new DotNetCliOptions
-        {
-            StandardOutputCallback = runOutputCollector.AppendOutput,
-            StandardErrorCallback = runOutputCollector.AppendError,
-            StartDebugSession = context.StartDebugSession,
-            DisableExtensionLaunch = context.IsTestRun,
-            Debug = context.Debug,
-            KillEntireProcessTreeOnCancel = ShouldKillEntireProcessTreeOnCancel(_environment.IsWindows()),
-            // Run path opts into the shared shutdown ladder so pure .NET AppHosts get the
-            // same graceful-then-escalate semantics as TypeScript AppHosts (which already
-            // route through AppHostServerSession/ProcessGuestLauncher). Build, restore,
-            // package add, layout, and other short-lived invocations leave these unset so
-            // they continue to use the shared ladder's force-kill mode.
-            IsolateConsole = true,
-            // dotnet run nests its own non-breakaway job inside the CLI job, preventing DCP
-            // from escaping the CLI job to finish resource cleanup. Direct launches have no
-            // intervening job and opt back into the CLI job below.
-            KillOnParentExit = false,
-            Lifetime = ChildProcessLifetime.AppHost,
-            // The bundled AppHost run hook delegates dotnet run to aspire run. The SDK passes
-            // its selected profile through DOTNET_LAUNCH_PROFILE rather than a CLI argument.
-            // Preserve that selection for both direct launch and the dotnet run fallback,
-            // while allowing an explicit Aspire CLI option to take precedence.
-            LaunchProfile = context.LaunchProfile ?? GetEffectiveEnvironmentValue(env, "DOTNET_LAUNCH_PROFILE"),
-            ExtensionAppHostLaunchCompletedAsync = deferBuildCompletion
-                ? () =>
-                {
-                    SignalBuildCompletion();
-                    return Task.CompletedTask;
-                }
-                : null,
-        }.WithGracefulShutdown(_gracefulShutdownSignaler, _shutdownService);
-
-        // The backchannel completion source is the contract with RunCommand
-        // We signal this when the backchannel is ready, RunCommand uses it for UX
-        var backchannelCompletionSource = context.BackchannelCompletionSource ?? new TaskCompletionSource<IAppHostCliBackchannel>();
-
-        if (isSingleFileAppHost)
-        {
-            ConfigureSingleFileRunEnvironment(effectiveAppHostFile, env, args: context.UnmatchedTokens);
-        }
-        if (context.IsTestRun && context.EnvironmentVariables.TryGetValue(KnownConfigNames.TestOutputPath, out var testOutputPath))
-        {
-            env[KnownConfigNames.TestOutputPath] = testOutputPath;
-        }
-
-        env[KnownConfigNames.DcpWorkloadId] = AppHostWorkloadId.Create(effectiveAppHostFile);
-
-        var directRun = !isSingleFileAppHost && !watch && !isExtensionHost
-            ? await TryCreateDirectRunSpecAsync(effectiveAppHostFile, env, context.UnmatchedTokens, runOptions.NoLaunchProfile, runOptions.LaunchProfile, cancellationToken)
-            : null;
 
         // Start the apphost - the runner will signal the backchannel when ready
         try
         {
+            // Handle isolated mode after build so QueryUserSecretsIdAsync reuses the build-seeded
+            // AppHostProjectInfo cache instead of spawning an extra pre-build MSBuild evaluation.
+            if (context.Isolated)
+            {
+                using var isolatedModeActivity = _profilingTelemetry.StartAppHostConfigureIsolatedMode();
+                try
+                {
+                    isolatedUserSecretsId = await ConfigureIsolatedModeAsync(effectiveAppHostFile, env, cancellationToken);
+                    _logger.LogInformation("Aspire run isolated. Isolated UserSecretsId: {IsolatedUserSecretsId}", isolatedUserSecretsId);
+                }
+                catch (Exception ex)
+                {
+                    isolatedModeActivity.SetError(ex.Message);
+                    context.BuildCompletionSource?.TrySetResult(false);
+                    throw;
+                }
+            }
+
+            // RunCommand may display captured AppHost output as soon as BuildCompletionSource is signaled.
+            // Store the collector first so failures that occur immediately after preparation are not lost
+            // to a race between the AppHost process and RunCommand's UX path.
+            var runOutputCollector = new OutputCollector(_fileLoggerProvider, CliLogFormat.Categories.AppHost);
+            context.OutputCollector = runOutputCollector;
+
+            void SignalBuildCompletion()
+            {
+                context.BuildCompletionSource?.TrySetResult(true);
+                activity.AddAppHostBuildReadyEvent();
+            }
+
+            if (!deferBuildCompletion)
+            {
+                SignalBuildCompletion();
+            }
+
+            var runOptions = new DotNetCliOptions
+            {
+                StandardOutputCallback = runOutputCollector.AppendOutput,
+                StandardErrorCallback = runOutputCollector.AppendError,
+                StartDebugSession = context.StartDebugSession,
+                DisableExtensionLaunch = context.IsTestRun,
+                Debug = context.Debug,
+                KillEntireProcessTreeOnCancel = ShouldKillEntireProcessTreeOnCancel(_environment.IsWindows()),
+                // Run path opts into the shared shutdown ladder so pure .NET AppHosts get the
+                // same graceful-then-escalate semantics as TypeScript AppHosts (which already
+                // route through AppHostServerSession/ProcessGuestLauncher). Build, restore,
+                // package add, layout, and other short-lived invocations leave these unset so
+                // they continue to use the shared ladder's force-kill mode.
+                IsolateConsole = true,
+                // dotnet run nests its own non-breakaway job inside the CLI job, preventing DCP
+                // from escaping the CLI job to finish resource cleanup. Direct launches have no
+                // intervening job and opt back into the CLI job below.
+                KillOnParentExit = false,
+                Lifetime = ChildProcessLifetime.AppHost,
+                // The bundled AppHost run hook delegates dotnet run to aspire run. The SDK passes
+                // its selected profile through DOTNET_LAUNCH_PROFILE rather than a CLI argument.
+                // Preserve that selection for both direct launch and the dotnet run fallback,
+                // while allowing an explicit Aspire CLI option to take precedence.
+                LaunchProfile = context.LaunchProfile ?? GetEffectiveEnvironmentValue(env, "DOTNET_LAUNCH_PROFILE"),
+                ExtensionAppHostLaunchCompletedAsync = deferBuildCompletion
+                    ? () =>
+                    {
+                        SignalBuildCompletion();
+                        return Task.CompletedTask;
+                    }
+                    : null,
+            }.WithGracefulShutdown(_gracefulShutdownSignaler, _shutdownService);
+
+            // The backchannel completion source is the contract with RunCommand
+            // We signal this when the backchannel is ready, RunCommand uses it for UX
+            var backchannelCompletionSource = context.BackchannelCompletionSource ?? new TaskCompletionSource<IAppHostCliBackchannel>();
+
+            if (isSingleFileAppHost)
+            {
+                ConfigureSingleFileRunEnvironment(effectiveAppHostFile, env, args: context.UnmatchedTokens);
+            }
+            if (context.IsTestRun && context.EnvironmentVariables.TryGetValue(KnownConfigNames.TestOutputPath, out var testOutputPath))
+            {
+                env[KnownConfigNames.TestOutputPath] = testOutputPath;
+            }
+
+            env[KnownConfigNames.DcpWorkloadId] = AppHostWorkloadId.Create(effectiveAppHostFile);
+
+            var directRun = !isSingleFileAppHost && !watch && !isExtensionHost
+                ? await TryCreateDirectRunSpecAsync(effectiveAppHostFile, env, context.UnmatchedTokens, runOptions.NoLaunchProfile, runOptions.LaunchProfile, cancellationToken)
+                : null;
+
             // The AppHost may already have been built above, but watch mode intentionally still
             // runs with builds enabled. Passing --no-build through to dotnet watch breaks hot reload
             // because watch owns the incremental build loop and its environment setup.
@@ -1760,16 +2047,20 @@ internal sealed partial class DotNetAppHostProject : IAppHostProject
 
     internal static bool ShouldKillEntireProcessTreeOnCancel(bool isWindows) => !isWindows;
 
+    private async Task<EnsureCertificatesTrustedResult> EnsureDevCertificatesTrustedCoreAsync(CancellationToken cancellationToken)
+    {
+        using var certActivity = _profilingTelemetry.StartAppHostEnsureDevCertificates();
+        var certResult = await _certificateService.EnsureCertificatesTrustedAsync(cancellationToken);
+        certActivity.SetDevCertificateEnvironmentVariables(certResult.EnvironmentVariables.Count);
+
+        return certResult;
+    }
+
     private async Task EnsureDevCertificatesTrustedAsync(AppHostProjectContext context, Dictionary<string, string> env, CancellationToken cancellationToken)
     {
         try
         {
-            EnsureCertificatesTrustedResult certResult;
-            using (var certActivity = _profilingTelemetry.StartAppHostEnsureDevCertificates())
-            {
-                certResult = await _certificateService.EnsureCertificatesTrustedAsync(cancellationToken);
-                certActivity.SetDevCertificateEnvironmentVariables(certResult.EnvironmentVariables.Count);
-            }
+            var certResult = await EnsureDevCertificatesTrustedCoreAsync(cancellationToken);
 
             // Certificate trust can add platform-specific variables such as SSL_CERT_DIR on Linux.
             // These must flow into the AppHost process because the dashboard/resource service may
@@ -1865,27 +2156,72 @@ internal sealed partial class DotNetAppHostProject : IAppHostProject
         var noRestore = isSingleFileAppHost && context.NoBuild ? false : context.NoRestore;
         using var buildActivity = _profilingTelemetry.StartAppHostBuild(noRestore, isExtensionHost, extensionHasBuildCapability);
 
-        var buildOptions = new DotNetCliOptions
+        string? inspectionFilePath = null;
+        if (!isSingleFileAppHost && CanCaptureAppHostInfoDuringBuild(effectiveAppHostFile))
         {
-            StandardOutputCallback = buildOutputCollector.AppendOutput,
-            StandardErrorCallback = buildOutputCollector.AppendError,
-        };
-
-        using var restoreProgressTargetsFile = CreateRestoreProgressTargetsFile(noRestore, buildEnvironment);
-        var buildExitCode = await AppHostHelper.BuildAppHostAsync(_runner, _interactionService, effectiveAppHostFile, noRestore, buildEnvironment, restoreProgressTargetsFile?.Path, buildOptions, showElapsedTime: true, cancellationToken);
-        buildActivity.SetAppHostBuildExitCode(buildExitCode);
-
-        if (buildExitCode == 0)
-        {
-            return (null, true, false);
+            try
+            {
+                inspectionFilePath = _temporaryStorage.GetTempFileName();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogDebug(ex, "Failed to create temporary AppHost inspection output file.");
+            }
         }
 
-        // Preserve the build output before signaling failure. RunCommand reads this collector after
-        // BuildCompletionSource completes so users see the compiler diagnostics instead of only a
-        // generic "project could not be built" message.
-        context.OutputCollector = buildOutputCollector;
-        context.BuildCompletionSource?.TrySetResult(false);
-        return (CliExitCodes.FailedToBuildArtifacts, false, false);
+        try
+        {
+            var buildOptions = new DotNetCliOptions
+            {
+                StandardOutputCallback = buildOutputCollector.AppendOutput,
+                StandardErrorCallback = buildOutputCollector.AppendError,
+                AppHostInspectionOutputFile = inspectionFilePath is null ? null : new FileInfo(inspectionFilePath),
+            };
+
+            using var restoreProgressTargetsFile = CreateRestoreProgressTargetsFile(noRestore, buildEnvironment);
+            var buildExitCode = await AppHostHelper.BuildAppHostAsync(_runner, _interactionService, effectiveAppHostFile, noRestore, buildEnvironment, restoreProgressTargetsFile?.Path, buildOptions, showElapsedTime: true, cancellationToken);
+            buildActivity.SetAppHostBuildExitCode(buildExitCode);
+
+            if (buildExitCode == 0)
+            {
+                if (inspectionFilePath is not null && new FileInfo(inspectionFilePath) is { Exists: true, Length: > 0 })
+                {
+                    try
+                    {
+                        using var stream = File.OpenRead(inspectionFilePath);
+                        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
+                        await _appHostInfoResolver.SeedFromBuildOutputAsync(effectiveAppHostFile, document.RootElement, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+                    {
+                        _logger.LogDebug(ex, "Failed to read build-captured AppHost inspection output from {Path}.", inspectionFilePath);
+                    }
+                }
+
+                return (null, true, false);
+            }
+
+            // Preserve the build output before signaling failure. RunCommand reads this collector after
+            // BuildCompletionSource completes so users see the compiler diagnostics instead of only a
+            // generic "project could not be built" message.
+            context.OutputCollector = buildOutputCollector;
+            context.BuildCompletionSource?.TrySetResult(false);
+            return (CliExitCodes.FailedToBuildArtifacts, false, false);
+        }
+        finally
+        {
+            if (inspectionFilePath is not null)
+            {
+                try
+                {
+                    File.Delete(inspectionFilePath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.LogDebug(ex, "Failed to delete temporary AppHost inspection output file {Path}.", inspectionFilePath);
+                }
+            }
+        }
     }
 
     private async Task<(bool IsCompatibleAppHost, string? AspireHostingVersion, bool IsUsingCliBundle)> CheckAppHostCompatibilityAsync(

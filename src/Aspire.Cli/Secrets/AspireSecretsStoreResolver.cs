@@ -57,6 +57,29 @@ internal sealed class AspireSecretsStoreResolver(
         return ResolveAppHostId(appHostFile, userSecretsId);
     }
 
+    /// <summary>
+    /// Resolves the AppHost identity for <c>aspire run</c> / <c>aspire start</c>, avoiding a pre-build
+    /// MSBuild evaluation when <paramref name="deferMsBuildEvaluationUntilBuild"/> is enabled and the
+    /// project's <c>UserSecretsId</c> is already cached or statically determinable from XML.
+    /// </summary>
+    public async Task<string> ResolveAppHostIdForRunAsync(
+        FileInfo appHostFile,
+        IAppHostProject project,
+        bool deferMsBuildEvaluationUntilBuild,
+        CancellationToken cancellationToken)
+    {
+        if (deferMsBuildEvaluationUntilBuild && project is DotNetAppHostProject dotNetProject)
+        {
+            var (resolved, staticUserSecretsId) = await dotNetProject.TryResolveUserSecretsIdWithoutMsBuildAsync(appHostFile, cancellationToken).ConfigureAwait(false);
+            if (resolved)
+            {
+                return ResolveAppHostId(appHostFile, staticUserSecretsId);
+            }
+        }
+
+        return await ResolveAppHostIdAsync(appHostFile, project, cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<AspireSecretsStoreResult?> ResolveAsync(
         FileInfo? projectFile,
         string? environmentName,
@@ -204,7 +227,10 @@ internal sealed class AspireSecretsStoreResolver(
     private static bool IsDevelopment(string environmentName) =>
         string.Equals(environmentName, AppHostEnvironmentDefaults.DevelopmentEnvironmentName, StringComparison.OrdinalIgnoreCase);
 
-    private string ResolveAppHostId(FileInfo appHostFile, string? userSecretsId)
+    private string ResolveAppHostId(FileInfo appHostFile, string? userSecretsId) =>
+        ResolveAppHostId(executionContext.HomeDirectory, appHostFile, userSecretsId);
+
+    internal static string ResolveAppHostId(DirectoryInfo homeDirectory, FileInfo appHostFile, string? userSecretsId)
     {
         var syntheticId = AspireSecretsPathHelper.ComputeSyntheticAppHostId(appHostFile.FullName);
         if (string.IsNullOrWhiteSpace(userSecretsId))
@@ -212,8 +238,8 @@ internal sealed class AspireSecretsStoreResolver(
             return syntheticId;
         }
 
-        var sourceDirectory = GetSecretsDirectoryPath(executionContext.HomeDirectory, syntheticId);
-        var destinationDirectory = GetSecretsDirectoryPath(executionContext.HomeDirectory, userSecretsId);
+        var sourceDirectory = GetSecretsDirectoryPath(homeDirectory, syntheticId);
+        var destinationDirectory = GetSecretsDirectoryPath(homeDirectory, userSecretsId);
         if (string.Equals(sourceDirectory, destinationDirectory, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(sourceDirectory))
         {
             return userSecretsId;
@@ -226,7 +252,7 @@ internal sealed class AspireSecretsStoreResolver(
         {
             var sourceStore = LoadSecretsStore(sourceFile);
             var environment = Path.GetFileNameWithoutExtension(sourceFile);
-            var destinationStore = LoadSecretsStore(GetSecretsFilePath(executionContext.HomeDirectory, userSecretsId, environment));
+            var destinationStore = LoadSecretsStore(GetSecretsFilePath(homeDirectory, userSecretsId, environment));
             destinationStore.MergeFrom(sourceStore);
 
             // Save atomically before removing the source. A failure must abort resolution so

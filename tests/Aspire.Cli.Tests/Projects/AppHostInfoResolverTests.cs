@@ -262,6 +262,73 @@ public sealed class AppHostInfoResolverTests(ITestOutputHelper outputHelper)
         Assert.Equal(["ComputeRunArguments"], capturedTargets);
     }
 
+    [Fact]
+    public async Task GetAppHostInfoAsync_InvalidatesInMemoryCacheWhenProjectAssetsAppears()
+    {
+        using var workspace = TemporaryWorkspace.CreateForCli(outputHelper);
+        var projectFile = CreateProjectFile(workspace);
+        var msbuildCalls = 0;
+        var runner = new TestDotNetCliRunner
+        {
+            GetProjectItemsAndPropertiesAsyncCallback = (_, _, _, _, _) =>
+            {
+                var call = Interlocked.Increment(ref msbuildCalls);
+                var useBundle = call > 1 ? "true" : "false";
+                return (0, JsonDocument.Parse($$"""
+                    {
+                      "Properties": {
+                        "IsAspireHost": "true",
+                        "AspireHostingSDKVersion": "17.1.0",
+                        "AspireUseCliBundle": "{{useBundle}}",
+                        "RunCommand": "/repo/bin/AppHost",
+                        "TargetFramework": "net10.0"
+                      },
+                      "Items": {}
+                    }
+                    """));
+            },
+        };
+        var resolver = new AppHostInfoResolver(runner, new NullAppHostInfoDiskCache());
+
+        var preRestore = await resolver.GetAppHostInfoAsync(projectFile, CancellationToken.None).DefaultTimeout();
+        Assert.False(preRestore.IsUsingCliBundle);
+
+        var objDirectory = Directory.CreateDirectory(Path.Combine(projectFile.DirectoryName!, "obj"));
+        File.WriteAllText(Path.Combine(objDirectory.FullName, "project.assets.json"), "{}");
+
+        var postRestore = await resolver.GetAppHostInfoAsync(projectFile, CancellationToken.None).DefaultTimeout();
+        Assert.True(postRestore.IsUsingCliBundle);
+        Assert.Equal(2, msbuildCalls);
+    }
+
+    [Fact]
+    public async Task SeedFromBuildOutputAsync_PopulatesInMemoryAndDiskCache()
+    {
+        using var workspace = TemporaryWorkspace.CreateForCli(outputHelper);
+        var projectFile = CreateProjectFile(workspace);
+        var runner = new TestDotNetCliRunner
+        {
+            GetProjectItemsAndPropertiesAsyncCallback = (_, _, _, _, _) =>
+                throw new InvalidOperationException("MSBuild evaluation should not run after SeedFromBuildOutputAsync."),
+        };
+        var diskCache = new TestAppHostInfoDiskCache();
+        var resolver = new AppHostInfoResolver(runner, diskCache);
+
+        using var buildJson = CreateAppHostInfoJson();
+        await resolver.SeedFromBuildOutputAsync(projectFile, buildJson.RootElement, CancellationToken.None).DefaultTimeout();
+
+        var cached = await resolver.TryGetCachedAppHostInfoAsync(projectFile, CancellationToken.None).DefaultTimeout();
+        var resolved = await resolver.GetAppHostInfoAsync(projectFile, CancellationToken.None).DefaultTimeout();
+
+        Assert.NotNull(cached);
+        Assert.True(cached.IsAspireHost);
+        Assert.True(cached.IsUsingCliBundle);
+        Assert.Equal("9.5.0", resolved.AspireHostingVersion);
+        Assert.Equal("/repo/bin/AppHost", resolved.RunCommand);
+        Assert.NotNull(diskCache.LastSavedEntry);
+        Assert.True(diskCache.LastSavedEntry.IsUsingCliBundle);
+    }
+
     private static FileInfo CreateProjectFile(TemporaryWorkspace workspace)
     {
         // Write a realistic AppHost project so the XML pre-filter detects it from the project
@@ -295,6 +362,8 @@ public sealed class AppHostInfoResolverTests(ITestOutputHelper outputHelper)
     {
         public AppHostInfoCacheEntry? Entry { get; init; }
 
+        public AppHostInfoCacheEntry? LastSavedEntry { get; private set; }
+
         public string GetCacheKey(FileInfo projectFile)
             => "test-key";
 
@@ -302,6 +371,10 @@ public sealed class AppHostInfoResolverTests(ITestOutputHelper outputHelper)
             => Task.FromResult(Entry);
 
         public Task SetAsync(FileInfo projectFile, string expectedCacheKey, AppHostInfoCacheEntry entry, CancellationToken cancellationToken)
-            => Task.CompletedTask;
+        {
+            LastSavedEntry = entry;
+
+            return Task.CompletedTask;
+        }
     }
 }

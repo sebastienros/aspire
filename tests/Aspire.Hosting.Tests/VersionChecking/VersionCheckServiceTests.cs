@@ -393,7 +393,8 @@ public class VersionCheckServiceTests
         DistributedApplicationOptions? options = null,
         IPackageVersionProvider? packageVersionProvider = null,
         IUserSecretsManager? userSecretsManager = null,
-        ILogger<VersionCheckService>? logger = null)
+        ILogger<VersionCheckService>? logger = null,
+        Microsoft.Extensions.Hosting.IHostApplicationLifetime? hostApplicationLifetime = null)
     {
         return new VersionCheckService(
             interactionService ?? new TestInteractionService(),
@@ -404,7 +405,25 @@ public class VersionCheckServiceTests
             new DistributedApplicationExecutionContext(new DistributedApplicationOperation()),
             timeProvider ?? new TestTimeProvider(),
             packageVersionProvider ?? new TestPackageVersionProvider(),
-            userSecretsManager ?? NoopUserSecretsManager.Instance);
+            userSecretsManager ?? NoopUserSecretsManager.Instance,
+            hostApplicationLifetime ?? StartedHostApplicationLifetime.Instance);
+    }
+
+    private sealed class StartedHostApplicationLifetime : Microsoft.Extensions.Hosting.IHostApplicationLifetime
+    {
+        public static readonly StartedHostApplicationLifetime Instance = new();
+        private readonly CancellationTokenSource _startedCts;
+
+        private StartedHostApplicationLifetime()
+        {
+            _startedCts = new CancellationTokenSource();
+            _startedCts.Cancel();
+        }
+
+        public CancellationToken ApplicationStarted => _startedCts.Token;
+        public CancellationToken ApplicationStopping => CancellationToken.None;
+        public CancellationToken ApplicationStopped => CancellationToken.None;
+        public void StopApplication() { }
     }
 
     private sealed class TestTimeProvider : TimeProvider

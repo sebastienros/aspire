@@ -308,10 +308,11 @@ internal sealed class RunCommand : BaseCommand
             AppHostProjectSearchResult searchResult;
             using (var findAppHostActivity = _profilingTelemetry.StartRunAppHostFindAppHost(passedAppHostProjectFile))
             {
-                searchResult = await _projectLocator.UseOrFindAppHostProjectFileAsync(
+                searchResult = await _projectLocator.UseOrFindAppHostProjectFileForLaunchAsync(
                     passedAppHostProjectFile,
                     multipleAppHostBehavior,
                     createSettingsFile: true,
+                    deferMsBuildEvaluationUntilBuild: IsDetachedStartChild() && !noBuild,
                     cancellationToken);
             }
             var effectiveAppHostFile = searchResult.SelectedProjectFile;
@@ -391,7 +392,7 @@ internal sealed class RunCommand : BaseCommand
             // Launch profiles can still change the environment in RunAsync. Pass the identity, not an
             // environment-specific file, so Hosting selects secrets after the final environment is known.
             context.EnvironmentVariables[KnownConfigNames.AspireUserSecretsId] =
-                await _aspireSecretsStoreResolver.ResolveAppHostIdAsync(effectiveAppHostFile, project, cancellationToken);
+                await _aspireSecretsStoreResolver.ResolveAppHostIdForRunAsync(effectiveAppHostFile, project, deferMsBuildEvaluationUntilBuild: !noBuild, cancellationToken);
 
             // Start the project run as a pending task - we'll handle UX while it runs
             var startupTimeout = TimeSpan.FromSeconds(timeoutSeconds);

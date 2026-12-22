@@ -72,10 +72,58 @@ internal sealed class DcpHost
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        await EnsureDcpContainerRuntimeAsync(cancellationToken).ConfigureAwait(false);
-        await EnsureDevelopmentCertificateTrustAsync(cancellationToken).ConfigureAwait(false);
-        await PrepareDcpTlsCertificateAsync(cancellationToken).ConfigureAwait(false);
-        EnsureDcpHostRunning();
+        // Probe the container runtime concurrently with developer certificate checks, PEM file
+        // preparation, and (when ContainerRuntimeInitializationTimeout is not gating startup on a
+        // healthy container runtime) DCP apiserver startup. `dcp info` queries the container runtime
+        // (~300-400ms) while `dcp start-apiserver` initializes its local API server and writes its
+        // kubeconfig (~250ms) without depending on the `dcp info` result.
+        var containerRuntimeTask = EnsureDcpContainerRuntimeAsync(cancellationToken);
+        var dcpHostStarted = false;
+        try
+        {
+            await EnsureDevelopmentCertificateTrustAsync(cancellationToken).ConfigureAwait(false);
+            await PrepareDcpTlsCertificateAsync(cancellationToken).ConfigureAwait(false);
+
+            if (_dcpOptions.ContainerRuntimeInitializationTimeout <= TimeSpan.Zero &&
+                !string.IsNullOrEmpty(_dcpOptions.CliPath) &&
+                File.Exists(_dcpOptions.CliPath))
+            {
+                EnsureDcpHostRunning();
+                dcpHostStarted = true;
+            }
+        }
+        catch
+        {
+            try
+            {
+                await containerRuntimeTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                // Preserve the primary startup exception when both tasks fail.
+            }
+
+            throw;
+        }
+
+        try
+        {
+            await containerRuntimeTask.ConfigureAwait(false);
+        }
+        catch
+        {
+            if (dcpHostStarted)
+            {
+                await StopAsync().ConfigureAwait(false);
+            }
+
+            throw;
+        }
+
+        if (!dcpHostStarted)
+        {
+            EnsureDcpHostRunning();
+        }
     }
 
     internal async Task EnsureDcpContainerRuntimeAsync(CancellationToken cancellationToken)
